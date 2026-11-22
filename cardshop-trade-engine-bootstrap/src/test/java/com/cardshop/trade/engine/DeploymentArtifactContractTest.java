@@ -18,11 +18,18 @@ import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.boot.logging.LogFile;
+import org.springframework.boot.logging.LoggingInitializationContext;
+import org.springframework.boot.logging.LoggingSystem;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.io.FileSystemResource;
 
 /**
@@ -310,7 +317,7 @@ class DeploymentArtifactContractTest {
     }
 
     @Test
-    void prodProfileDisablesStdoutFallbackFileByDefault(@TempDir Path tempDir) throws Exception {
+    void prodProfileRetainsStdoutWithoutTruncationOrCleanup(@TempDir Path tempDir) throws Exception {
         Path root = repositoryRoot();
         Path appHome = tempDir.resolve("app-home");
         Path fakeJdk = tempDir.resolve("fake-jdk");
@@ -330,6 +337,8 @@ class DeploymentArtifactContractTest {
                   exit 0
                 fi
                 printf 'started\\n' > "$JAVA_STARTED_FILE"
+                printf 'native-stdout\\n'
+                printf 'native-stderr\\n' >&2
                 while true; do sleep 1; done
                 """);
         fakeJdk.resolve("bin/java").toFile().setExecutable(true);
@@ -354,18 +363,55 @@ class DeploymentArtifactContractTest {
                 JAVA_STARTED_FILE='%s'
                 """.formatted(fakeJdk, javaStartedFile));
 
+        Files.createDirectories(appHome.resolve("logs"));
+        Path stdout = appHome.resolve("logs/cardshop-trade-engine-prod.out");
+        Files.writeString(stdout, "previous-process-output\n");
         try {
             String startOutput = runScript(appHome, "start", "prod");
             assertThat(startOutput)
                     .contains("Started cardshop-trade-engine profile=prod")
-                    .contains("stdout=disabled")
-                    .doesNotContain("cardshop-trade-engine-prod.out");
+                    .contains("cardshop-trade-engine-prod.out")
+                    .doesNotContain("stdout=disabled");
             assertThat(javaStartedFile).exists();
-            assertThat(appHome.resolve("logs/cardshop-trade-engine-prod.out")).doesNotExist();
+            assertThat(Files.readString(stdout))
+                    .contains("previous-process-output", "native-stdout", "native-stderr");
             assertThat(appHome.resolve("run/cardshop-trade-engine-prod.rotate.pid")).doesNotExist();
         } finally {
             if (Files.exists(appHome.resolve("run/cardshop-trade-engine-prod.pid"))) {
                 runScript(appHome, "stop", "prod");
+            }
+        }
+    }
+
+    @Test
+    void prodLoggingRetainsArchivesWhileTestKeepsItsExistingWindow(@TempDir Path tempDir) {
+        var logging = LoggingSystem.get(getClass().getClassLoader());
+        String oldPath = System.getProperty("LOG_PATH");
+        try {
+            for (String profile : List.of("prod", "test")) {
+                var environment = new StandardEnvironment();
+                environment.setActiveProfiles(profile);
+                environment.getPropertySources().addFirst(new MapPropertySource("log-test",
+                        Map.of("logging.file.path", tempDir.resolve(profile).toString())));
+                logging.beforeInitialize();
+                logging.initialize(new LoggingInitializationContext(environment),
+                        "classpath:logback-spring.xml", LogFile.get(environment));
+                var context = (ch.qos.logback.classic.LoggerContext) LoggerFactory.getILoggerFactory();
+                var appender = (ch.qos.logback.core.rolling.RollingFileAppender<?>) context
+                        .getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).getAppender("FILE");
+                var policy = (ch.qos.logback.core.rolling.TimeBasedRollingPolicy<?>) appender.getRollingPolicy();
+                assertThat(appender.isStarted()).isTrue();
+                assertThat(appender.isAppend()).isTrue();
+                assertThat(policy.getMaxHistory()).isEqualTo(profile.equals("prod") ? 0 : 90);
+                assertThat(policy.isCleanHistoryOnStart()).isEqualTo(!profile.equals("prod"));
+                logging.cleanUp();
+            }
+        } finally {
+            logging.cleanUp();
+            if (oldPath == null) {
+                System.clearProperty("LOG_PATH");
+            } else {
+                System.setProperty("LOG_PATH", oldPath);
             }
         }
     }

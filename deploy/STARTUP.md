@@ -159,8 +159,9 @@ HTTPS 保护 `app_secret`、token 和 `signKey` 在传输中的安全，属于�
 
 日志默认位于 `logs/`，可通过环境文件中的 `LOG_DIR` 调整：
 
-- `logs/cardshop-trade-engine.log`：主要业务日志，由 Logback 管理，按天和单文件 200MB 轮转，归档保留 90 天。
-- `logs/cardshop-trade-engine-<profile>.out`：开发、测试环境的 JVM 标准输出兜底文件，启动脚本负责轮转，用于定位启动阶段问题。
+- `logs/cardshop-trade-engine.log`：主要业务日志，由 Logback 管理，按天和单文件 200MB 轮转；生产永久保留、不设总容量删除，其他环境保留90天。
+- `logs/cardshop-trade-engine-<profile>.out`：JVM 标准输出/错误兜底文件，默认开启。开发、测试沿用启动脚本轮转；生产只追加、不截断、不按90天清理，避免原生输出丢失。生产必须保持`STDOUT_LOG_ENABLED=true`。
+- 生产XXL执行器日志清理关闭（`log-retention-days=-1`）；Nacos若覆盖此项也必须为-1。GC参数不使用有限文件数循环覆盖；永久留存仍需独立持久目录、磁盘增长监控及长期归档，不能以取消删除承诺无限磁盘。
 
 健康检查和指标路径：
 
