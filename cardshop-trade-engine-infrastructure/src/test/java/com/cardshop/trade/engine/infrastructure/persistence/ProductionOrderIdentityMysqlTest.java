@@ -143,6 +143,26 @@ class ProductionOrderIdentityMysqlTest {
     }
 
     @Test
+    void manualEntryNameIsProjectedOnlyForClaimedPlatformOrder() throws Exception {
+        jdbc.execute("alter table mc_order add column account_name varchar(255)");
+        for (String id : List.of("single-entry", "batch-entry", "different-platform-id")) {
+            jdbc.update("insert into recharge_admin_order_route(org_code,out_order_sn,order_id,owner,request_hash,"
+                    + "account_name,operator_id,parent_product_id,account,num) values(?,?,?,?,?,?,?,?,?,?)",
+                    "A35", "SG_" + id, id, "ENGINE", "a".repeat(64), "合成姓名", 17, "PARENT", "10000000000", 1);
+        }
+        single.persist(order("single-entry", "SG_single-entry"));
+        batch.persistBatchFactsOnly(List.of(order("batch-entry", "SG_batch-entry"),
+                order("ordinary", "SG_different-platform-id")));
+        assertThat(jdbc.queryForList("select order_Id from mc_order where account_name=? order by order_Id",
+                String.class, "合成姓名")).containsExactly("batch-entry", "single-entry");
+        assertThat(jdbc.queryForObject("select account_name from mc_order where order_Id='ordinary'", String.class)).isNull();
+        var mapper = new SqlSessionTemplate(factory(source)).getMapper(McOrderMapper.class);
+        assertThat(mapper.hasManualEngineClaim("single-entry","A35","SG_single-entry")).isTrue();
+        assertThat(mapper.hasManualEngineClaim("ordinary","A35","SG_different-platform-id")).isFalse();
+        assertThat(mapper.hasManualEngineClaim("single-entry","a35","SG_single-entry")).isFalse();
+    }
+
+    @Test
     void replayPreservesFactsButEveryImmutableIdentityChangeRollsBack() {
         var original = aggregate("O1", "OUT", "A35", 137, "hash", "v1", "SHA-256");
         single.persist(original);

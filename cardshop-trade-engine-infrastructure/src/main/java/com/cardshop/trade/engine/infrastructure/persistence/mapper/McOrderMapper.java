@@ -17,6 +17,39 @@ import org.apache.ibatis.annotations.Param;
 @Mapper
 public interface McOrderMapper extends BaseMapper<McOrderDO> {
 
+    /** 前缀只用于跳过普通订单的额外查询，不是归属证据。参见详细设计「管理端人工录入名创直充」。 */
+    String MANUAL_EXTERNAL_PREFIX = "SG_";
+
+    @org.apache.ibatis.annotations.Select("""
+            select exists(select 1 from recharge_admin_order_route where order_id=#{orderId} and owner='ENGINE'
+              and binary order_id=binary #{orderId} and binary org_code=binary #{org}
+              and binary out_order_sn=binary #{external})
+            """)
+    boolean hasManualEngineClaim(@Param("orderId") String orderId, @Param("org") String org,
+            @Param("external") String external);
+
+    /** 同一落库事务仅补首次录入的账号姓名，不覆盖存量姓名或写普通商户订单。 */
+    @org.apache.ibatis.annotations.Update("""
+            <script>
+            update mc_order o set account_name=(
+              select r.account_name from recharge_admin_order_route r where r.order_id=o.order_Id and r.owner='ENGINE'
+                and binary o.order_Id=binary r.order_id and binary o.org_code=binary r.org_code
+                and binary o.out_orderId=binary r.out_order_sn)
+            where o.order_Id in <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+              and o.trade_engine_owned=1 and o.account_name is null
+              and exists(select 1 from recharge_admin_order_route r where r.order_id=o.order_Id and r.owner='ENGINE'
+                and r.account_name is not null and binary o.order_Id=binary r.order_id
+                and binary o.org_code=binary r.org_code and binary o.out_orderId=binary r.out_order_sn)
+            </script>
+            """)
+    int copyManualAccountNames(@Param("ids") List<String> ids);
+
+    default void projectManualNames(List<McOrderDO> rows) {
+        var ids = rows.stream().filter(row -> row.getOutOrderId().startsWith(MANUAL_EXTERNAL_PREFIX))
+                .map(McOrderDO::getOrderId).toList();
+        if (!ids.isEmpty()) copyManualAccountNames(ids);
+    }
+
     /** 同商户直充受理/观察，锁定仅用于受理短事务；参见详细设计9.3.2。 */
     @org.apache.ibatis.annotations.Select("""
             <script>

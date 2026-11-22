@@ -68,7 +68,11 @@ public class MybatisRechargeOrderPersistenceAdapter implements RechargeOrderPers
             ObjectMapper objectMapper,
             Duration dispatchInitialDelay) {
         this(
-                orderMapper::insertIfAbsent,
+                row -> {
+                    int affected = orderMapper.insertIfAbsent(row);
+                    orderMapper.projectManualNames(List.of(row));
+                    return affected;
+                },
                 extMapper::insertOrUpdatePersistState,
                 dispatchOutboxMapper::insertIfAbsent,
                 balanceDeltaOutboxMapper::insertIfAbsent,

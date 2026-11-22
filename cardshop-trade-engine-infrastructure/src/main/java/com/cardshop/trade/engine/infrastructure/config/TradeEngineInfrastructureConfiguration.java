@@ -780,12 +780,14 @@ public class TradeEngineInfrastructureConfiguration {
     public com.cardshop.trade.engine.application.recharge.MerchantNotifyPreparationService merchantNotifyPreparationService(
             com.cardshop.trade.engine.infrastructure.notify.bocom.BocomNotifyProperties bocom,
             ObjectProvider<V12SigningCredentialStorePort> credentials,
-            ObjectProvider<MerchantNotifyPayloadSigner> signers,Clock clock) {
+            ObjectProvider<MerchantNotifyPayloadSigner> signers, Clock clock, ObjectProvider<McOrderMapper> orders) {
         var store=credentials.getIfAvailable(V12SigningCredentialStorePort::unavailable);
         return new com.cardshop.trade.engine.application.recharge.MerchantNotifyPreparationService(
                 new com.cardshop.trade.engine.infrastructure.notify.bocom.ConfiguredMerchantNotifyRouteAdapter(bocom),
                 signers.getIfAvailable(()->new V1MerchantNotifyPayloadSigner(store)),
-                new com.cardshop.trade.engine.application.recharge.V12RedemptionNotifyPayloadSigner(store),clock);
+                new com.cardshop.trade.engine.application.recharge.V12RedemptionNotifyPayloadSigner(store), clock,
+                order -> order.outOrderSn().startsWith(McOrderMapper.MANUAL_EXTERNAL_PREFIX)
+                        && orders.getObject().hasManualEngineClaim(order.orderId(), order.orgCode(), order.outOrderSn()));
     }
 
     @Bean

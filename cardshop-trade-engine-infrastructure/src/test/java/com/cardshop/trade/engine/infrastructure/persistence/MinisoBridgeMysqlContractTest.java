@@ -61,6 +61,16 @@ class MinisoBridgeMysqlContractTest {
 
         new ResourceDatabasePopulator(new ClassPathResource("miniso-bridge/legacy-baseline.sql"))
                 .execute(dataSource);
+        // 0026 正式兼容迁移要求 MySQL 8.0.36+ 和 RC；8.0.28 的 RC/RR 回调夹具只补它所需的列。
+        // 不改共用旧基线，避免兼容迁移测试失去从缺列开始的覆盖。参见详细设计 8.2.1、9.8。
+        jdbc.execute("ALTER TABLE mc_order ADD COLUMN trade_engine_owned TINYINT NOT NULL DEFAULT 0");
+        // 旧端退款在锁券之前当前读价格决策；用真实表锁验证，无需载入完整价格子系统。
+        jdbc.execute("""
+                CREATE TABLE mc_recharge_price_decision (
+                    order_id VARCHAR(100) NOT NULL PRIMARY KEY,
+                    blocked BOOLEAN NOT NULL
+                ) ENGINE=InnoDB
+                """);
         try (Connection connection = dataSource.getConnection();
                 var resources = new ClassLoaderResourceAccessor();
                 var liquibase = new Liquibase(MASTER, resources,
@@ -120,6 +130,7 @@ class MinisoBridgeMysqlContractTest {
      */
     private void assertInitialOwnershipPublicationAtomic(javax.sql.DataSource source, JdbcTemplate jdbc) throws Exception {
         var config = new org.apache.ibatis.session.Configuration();
+        config.setMapUnderscoreToCamelCase(true); // 与生产一致，身份校验依赖主单和扩展查询的列映射。
         config.addMapper(com.cardshop.trade.engine.infrastructure.persistence.mapper.McOrderMapper.class);
         config.addMapper(com.cardshop.trade.engine.infrastructure.persistence.mapper.RechargeOrderExtMapper.class);
         var factory = new org.mybatis.spring.SqlSessionFactoryBean();
@@ -264,17 +275,18 @@ class MinisoBridgeMysqlContractTest {
         var decisions = f.jdbc.queryForList("select * from recharge_order_ext order by order_id");
         var notifications = f.jdbc.queryForList("select * from recharge_notify_task order by task_id");
         var history = checksums(f.jdbc);
-        assertThat(history.getLast().get("ID")).isEqualTo("0025-miniso-no-release-decision");
+        assertThat(history.subList(history.size()-2,history.size())).extracting(r -> r.get("ID"))
+                .containsExactly("0025-miniso-no-release-decision", "0027-admin-order-route");
         try (var connection = f.source.getConnection(); var resources = new ClassLoaderResourceAccessor();
                 var migration = new Liquibase(MASTER, resources,
                         DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection)))) {
-            migration.rollback(1, new Contexts(), new LabelExpression());
+            migration.rollback(2, new Contexts(), new LabelExpression());
         }
         assertBridgeStructure(f.jdbc);
         assertHistoricalAuthorizationAbsent(f.jdbc);
         assertThat(f.jdbc.queryForList("select * from recharge_order_ext order by order_id")).isEqualTo(decisions);
         assertThat(f.jdbc.queryForList("select * from recharge_notify_task order by task_id")).isEqualTo(notifications);
-        assertThat(checksums(f.jdbc)).isEqualTo(history.subList(0, history.size() - 1));
+        assertThat(checksums(f.jdbc)).isEqualTo(history.subList(0, history.size() - 2));
         // SELECT 1回滚保留结构但撤销迁移账本，不能把再次update当成常规应用回滚操作。
         System.out.println("NO_RELEASE rollback: columns/decisions/notifications preserved; previous migration checksums unchanged");
     }

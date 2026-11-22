@@ -93,7 +93,11 @@ public class MybatisBatchRechargeOrderPersistenceAdapter
             TradeEngineObservabilityMetrics observabilityMetrics,
             Duration dispatchInitialDelay) {
         this(
-                mappers.orderMapper()::insertOrderBatchIfAbsent,
+                rows -> {
+                    int affected = mappers.orderMapper().insertOrderBatchIfAbsent(rows);
+                    mappers.orderMapper().projectManualNames(rows);
+                    return affected;
+                },
                 mappers.extMapper()::insertExtBatchOrUpdatePersistState,
                 mappers.dispatchOutboxMapper()::insertDispatchOutboxBatchIfAbsent,
                 mappers.balanceDeltaOutboxMapper()::insertBalanceDeltaBatchIfAbsent,

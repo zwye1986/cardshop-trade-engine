@@ -76,6 +76,40 @@ class ProductionCompatibilityStackIntegrationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
+    void adminHttpAcceptsAtSelectedPriceAndBrokerReplayDoesNotDeductTwice() throws Exception {
+        try (var f = new Fixture(null)) {
+            String id = "A202611210101010000000001", external = "SG_stack-admin";
+            f.jdbc.execute("alter table mc_order add account_name varchar(255)");
+            f.jdbc.execute("alter table mc_ext_depart add app_id varchar(64)");
+            f.jdbc.execute("insert into mc_ext_depart(org_code,balance,credit_status,app_id) values('COMPAT',10000,'0','app')");
+            f.jdbc.execute("alter table mc_product add limit_number int,add status int,add channel varchar(64),add type int,add base_price bigint");
+            f.jdbc.execute("create table mc_depart_product(org_code varchar(64),parent_id varchar(64),product_id varchar(64),status int,price bigint)");
+            f.jdbc.execute("create table mc_product_set(product_id varchar(64),org_code varchar(64),status int,is_public int,quota bigint)");
+            f.jdbc.execute("insert into mc_product(product_id,status,channel,type,base_price) values('SKU',1,'MINISO',1,100),('EXPENSIVE',1,'MINISO',1,100)");
+            f.jdbc.execute("insert into mc_depart_product values('COMPAT','P','SKU',1,137),('COMPAT','P','EXPENSIVE',1,200)");
+            f.jdbc.update("insert into recharge_admin_order_route(org_code,out_order_sn,owner,order_id,request_hash,parent_product_id,account,num,account_name,operator_id) values(?,?,'ENGINE',?,?,'P','13800000000',1,'合成姓名',17)", ORG,external,id,"a".repeat(64));
+            f.product = V1ProductSelection.passed("P","SKU","MINISO","合成券","codekey",1,137L,1000L,100L,1L).withSupplierBatchId("batch");
+            f.seedRedis();
+            f.startHttp();
+            var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + f.server.port() + "/internal/admin/miniso/orders"))
+                    .header("Authorization","Bearer fixture-admin").header("Content-Type","application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(Map.of("orgCode",ORG,"appId","app","outOrderSn",external,
+                            "orderId",id,"parentProductId","P","account","13800000000","num",1)))).build();
+            var http = HttpClient.newHttpClient();
+            var result = JSON.readTree(http.send(request,HttpResponse.BodyHandlers.ofString()).body());
+            assertThat(result.path("code").asText()).as(result.toString()).isEqualTo("200");
+            assertThat(result.path("data").path("order_sn").asText()).isEqualTo(id);
+            var msg = f.deliver(false,false);
+            f.publish(msg); f.deliver(true,false);
+            assertThat(JSON.readTree(http.send(request,HttpResponse.BodyHandlers.ofString()).body()).path("code").asText()).isEqualTo("505");
+            f.assertBalance(9863,137); f.assertQueuesEmpty();
+            assertThat(f.jdbc.queryForObject("select account_name from mc_order where order_Id=? and trade_engine_owned=1 and order_price=137",String.class,id)).isEqualTo("合成姓名");
+            assertThat(f.jdbc.queryForObject("select value from mc_depart_record where order_id=?",Long.class,id)).isEqualTo(137L);
+            assertThat(f.jdbc.queryForObject("select count(*) from recharge_dispatch_outbox where order_id=?",Long.class,id)).isOne();
+        }
+    }
+
+    @Test
     void persistentOccupancyRejectsHttpWithoutRedisOrMqEffectsAndFreeNumberStillWorks() throws Exception {
         try (var f = new Fixture(null)) {
             f.jdbc.execute("insert into mc_order(order_Id,org_code,out_orderId,product_type,order_price,order_status) "
@@ -452,8 +486,9 @@ class ProductionCompatibilityStackIntegrationTest {
             assertThat(cache.writeSnapshotIfLockOwned(ORG, "P", token, selection(), clock.instant())).isTrue();
         }
 
+        private V1ProductSelection product = V1ProductSelection.passed("P", "SKU", "BOCOM", "合成商品", "codekey", 1, ORDER_AMOUNT_CENT, 1000L, 100L, 1L);
         private V1ProductSelection selection() {
-            return V1ProductSelection.passed("P", "SKU", "BOCOM", "合成商品", "codekey", 1, ORDER_AMOUNT_CENT, 1000L, 100L, 1L);
+            return product;
         }
 
         /** 仅为本例模拟待落库版本前进，不再调用accept、不增加预扣。 */
@@ -488,6 +523,9 @@ class ProductionCompatibilityStackIntegrationTest {
             context = new AnnotationConfigApplicationContext();
             context.register(WebConfig.class);
             context.getBeanFactory().registerSingleton("compatController", controller);
+            context.getBeanFactory().registerSingleton("dataSource", dataSource(schema));
+            context.getBeanFactory().registerSingleton("fixtureAdmin", new com.cardshop.trade.engine.bootstrap.admin.AdminMinisoOrderController(
+                    "fixture-admin",useCase,context.getBeanFactory().getBeanProvider(javax.sql.DataSource.class)));
             context.refresh();
             server = reactor.netty.http.server.HttpServer.create().host("127.0.0.1").port(0)
                     .handle(new ReactorHttpHandlerAdapter(WebHttpHandlerBuilder.applicationContext(context).build())).bindNow();

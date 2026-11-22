@@ -72,8 +72,8 @@ JAVA_HOME="$JAVA21_HOME" PATH="$JAVA21_HOME/bin:$PATH" mvn -B -f "$ROOT/pom.xml"
 python3 - "$ROOT/cardshop-trade-engine-bootstrap/target/surefire-reports/TEST-com.cardshop.trade.engine.bootstrap.config.ProductionCompatibilityStackIntegrationTest.xml" <<'PY'
 import sys, xml.etree.ElementTree as E
 r = E.parse(sys.argv[1]).getroot()
-assert int(r.attrib['tests']) == 4, r.attrib
+assert int(r.attrib['tests']) == 5, r.attrib
 assert all(int(r.attrib.get(k, 0)) == 0 for k in ('failures', 'errors', 'skipped')), r.attrib
-print('VERIFIED:', r.attrib['name'], 'tests=4 failures=0 errors=0 skipped=0')
+print('VERIFIED:', r.attrib['name'], 'tests=5 failures=0 errors=0 skipped=0')
 PY
 printf 'PASS: HTTP occupancy, writer retry, SIGKILL recovery, version advance/stale mark/old MQ replay; synthetic local data only\n'

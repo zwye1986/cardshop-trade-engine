@@ -35,6 +35,17 @@ class MerchantNotifyPreparationServiceTest {
         assertThat(encoded.path("total_price").longValue()).isEqualTo(1950);
         assertThat(task.payload().get("timestamp")).isEqualTo("1792551600000");
     }
+    @Test void trustedManualOrderNeverCreatesTerminalOrVoucherTask() {
+        var service = new MerchantNotifyPreparationService((org,url) -> Optional.of(BANK),NO_KEY,null,CLOCK,
+                facts -> facts.orderId().equals("manual-platform-id"));
+        var manual = new RechargeFulfillmentOrder("manual-platform-id","SG_one","A35","account","P","C","MINISO",
+                98,"",12,"DB_PERSISTED","PASSED",true,true);
+        assertThat(service.orderStatus(manual,"12",10)).isEmpty();
+        assertThat(service.orderStatus(manual,"6",10)).isEmpty();
+        assertThat(service.cancelled(manual,CLOCK.instant(),10)).isEmpty();
+        assertThat(service.redeemed(manual,"evt",LocalDateTime.now(CLOCK),10)).isEmpty();
+        assertThat(service.orderStatus(order("",98),"12",10)).isPresent();
+    }
     @Test void redeemedAndCancelledKeepDistinctFactsAndOriginalEventTimes() throws Exception {
         var service = service((org,url) -> Optional.of(BANK));
         var useTime = LocalDateTime.parse("2026-10-20T08:09:10");

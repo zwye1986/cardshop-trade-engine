@@ -403,6 +403,21 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
         }
     }
 
+    /** 已由独立服务凭证鉴权的人工单；归属与业务校验在 DB 执行器完成，绝不合成银行签名。 */
+    public CompletionStage<V1CardApiResult> createAdminMinisoOrder(AdminMinisoCreate command, AdminMinisoCreate.Policy policy) {
+        if (!command.valid()) return CompletableFuture.completedFuture(V1CardApiResultStatus.PARAM_ERROR.result());
+        return CompletableFuture.supplyAsync(() -> {
+            if (!policy.owns(command)) return Preparation.error(V1CardApiResultStatus.AUTH_FAILED.result());
+            var merchant = merchantProfilePort.findByAppIdAndOrgCode(command.appId(), command.orgCode())
+                    .filter(m -> m.enabled() && command.appId().equals(m.appId()) && command.orgCode().equals(m.orgCode()));
+            if (merchant.isEmpty()) return Preparation.error(V1CardApiResultStatus.AUTH_FAILED.result());
+            var request = new V1RechargeCreateOrderRequest(command.orgCode(), command.outOrderSn(), command.parentProductId(),
+                    null, command.account(), command.num(), null, null, null, UUID.randomUUID().toString().replace("-", ""), null, null);
+            return prepareOrder(merchant.get(), request, command, policy);
+        }, tradeDbTaskExecutor).thenCompose(p -> p.errorResult != null ? CompletableFuture.completedFuture(p.errorResult)
+                : acceptAfterDependencyGate(p));
+    }
+
     private void recordStage(String stage, Duration duration) {
         stageObserverSupplier.get().recordStage(stage, duration);
     }
@@ -603,6 +618,11 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
         if (syntaxError != null) {
             return Preparation.error(V1CardApiResultStatus.PARAM_ERROR.result(syntaxError));
         }
+        return prepareOrder(merchant, request, null, null);
+    }
+
+    private Preparation prepareOrder(V1MerchantProfile merchant, V1RechargeCreateOrderRequest request,
+                                     AdminMinisoCreate admin, AdminMinisoCreate.Policy policy) {
         /*
          * 可信持久占用不依赖 Redis/Fallback 展示查询，且先于选品和失败事实发布。
          * prepare 已隔离到 tradeDbTaskExecutor；参见详细设计「3. API/V1 接入层」「8.2.1」。
@@ -631,6 +651,17 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                     merchant.orgCode(),
                     request.productId(),
                     request.account());
+            if (admin != null) {
+                if (productSelection.validationStatus() != ValidationStatus.PASSED || !productSelection.productSnapshotAvailable()
+                        || !"MINISO".equals(productSelection.supplierChannel()) || !Integer.valueOf(1).equals(productSelection.productType())
+                        || !StringUtils.hasText(productSelection.supplierBatchId()) || productSelection.salePriceCent() == null
+                        || productSelection.salePriceCent() <= 0 || productSelection.basePriceCent() == null
+                        || productSelection.salePriceCent() < productSelection.basePriceCent()) {
+                    return Preparation.error(V1CardApiResultStatus.BUSINESS_FAILED.result("不支持的商品或售价"));
+                }
+                var rejection = policy.check(admin, productSelection);
+                if (rejection != null) return Preparation.error(rejection);
+            }
             /*
              * 参见详细设计「6. Redis 受理与缓存层」：父商品选品快照已经由缓存选择器完成逻辑过期
              * 和单飞刷新。接单 Lua 前再执行 compare-and-repair，仅当 Redis 父快照仍匹配当前请求时
@@ -660,7 +691,7 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 merchant.orgCode(),
                 merchant.appId(),
                 request.outOrderSn(),
-                orderIdGenerator.nextOrderId(),
+                admin == null ? orderIdGenerator.nextOrderId() : admin.orderId(),
                 request.productId(),
                 productSelection.selectedProductId(),
                 request.account(),

@@ -20,11 +20,20 @@ public final class MerchantNotifyPreparationService {
     private final MerchantNotifyPayloadSigner direct;
     private final V12RedemptionNotifyPayloadSigner redemption;
     private final Clock clock;
+    private final java.util.function.Predicate<RechargeFulfillmentOrder> isManualEntry;
     private final Bocom2104PayloadCodec codec = new Bocom2104PayloadCodec();
 
     public MerchantNotifyPreparationService(MerchantNotifyRoutePort routes, MerchantNotifyPayloadSigner direct,
             V12RedemptionNotifyPayloadSigner redemption, Clock clock) {
+        this(routes, direct, redemption, clock, order -> false);
+    }
+
+    /** 生产装配使用持久归属而非当前名单，确保撤回切流后也不补发人工单通知。 */
+    public MerchantNotifyPreparationService(MerchantNotifyRoutePort routes, MerchantNotifyPayloadSigner direct,
+            V12RedemptionNotifyPayloadSigner redemption, Clock clock,
+            java.util.function.Predicate<RechargeFulfillmentOrder> isManualEntry) {
         this.routes = Objects.requireNonNull(routes);
+        this.isManualEntry = Objects.requireNonNull(isManualEntry);
         this.direct = Objects.requireNonNull(direct);
         this.redemption = redemption;
         this.clock = Objects.requireNonNull(clock);
@@ -53,6 +62,7 @@ public final class MerchantNotifyPreparationService {
             String taskId, String status, LocalDateTime useTime, Instant invalidTime, int retries) {
         Objects.requireNonNull(order);
         if (retries < 1) throw new IllegalArgumentException("positive notify retry limit required");
+        if (isManualEntry.test(order)) return Optional.empty();
         var resolved = routes.resolve(order.orgCode(), order.notifyUrl());
         if (resolved.isEmpty()) return Optional.empty();
         var route = resolved.orElseThrow();

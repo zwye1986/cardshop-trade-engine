@@ -99,6 +99,35 @@ class V1CreateRechargeOrderUseCaseServiceTest {
             existencePort);
 
     @Test
+    void adminUsesClaimedIdSelectedPriceAndLocalNonceAndNeverAcknowledgesForeignDuplicate() {
+        var cmd = new AdminMinisoCreate("A35", "app", "SG_test", "A202611210101010000000001", "parent", "13800000000", 1);
+        var product = V1ProductSelection.passed("parent", "child", "MINISO", "券", "codekey", 1, 321L, 500L, 300L, 7L)
+                .withSupplierBatchId("987");
+        var policy = org.mockito.Mockito.mock(AdminMinisoCreate.Policy.class);
+        var adminService = new V1CreateRechargeOrderUseCaseService(precheckService(), new RequestHashCanonicalizer(),
+                (app, org) -> Optional.of(new V1MerchantProfile(app, org, "", true, 1L)), (org, parent, account) -> product,
+                acceptPort, () -> { throw new AssertionError("人工单不能生成另一个平台号"); }, CLOCK,
+                new V1RechargeAcceptSettings(Duration.ofMinutes(5)), SYNC_EXECUTOR, existencePort);
+        assertThat(adminService.createAdminMinisoOrder(cmd, policy).toCompletableFuture().join().code()).isEqualTo("401");
+        assertThat(acceptPort.lastCommand).isNull();
+        org.mockito.Mockito.when(policy.owns(cmd)).thenReturn(true);
+        acceptPort.nextResult = new AcceptRechargeOrderResult(AcceptRechargeOrderStatus.ACCEPTED, cmd.orderId(), "PASSED",
+                "", "", true, true, 1);
+        assertThat(adminService.createAdminMinisoOrder(cmd, policy).toCompletableFuture().join().data())
+                .isEqualTo(Map.of("order_sn", cmd.orderId(), "out_order_sn", cmd.outOrderSn()));
+        assertThat(acceptPort.lastCommand.orderId()).isEqualTo(cmd.orderId());
+        assertThat(acceptPort.lastCommand.orderAmountCent()).isEqualTo(321L);
+        assertThat(acceptPort.lastCommand.nonceStr()).matches("[0-9a-f]{32}");
+        assertThat(acceptPort.lastCommand.supplierBatchId()).isEqualTo("987");
+        acceptPort.nextResult = new AcceptRechargeOrderResult(AcceptRechargeOrderStatus.DUPLICATE, "another", "", "", "", false, false, 0);
+        assertThat(adminService.createAdminMinisoOrder(cmd, policy).toCompletableFuture().join().code()).isEqualTo("505");
+        org.mockito.Mockito.when(policy.check(cmd, product)).thenReturn(com.cardshop.trade.engine.application.v1.V1CardApiResultStatus.BUSINESS_FAILED.result("限额"));
+        acceptPort.lastCommand = null;
+        assertThat(adminService.createAdminMinisoOrder(cmd, policy).toCompletableFuture().join().code()).isEqualTo("503");
+        assertThat(acceptPort.lastCommand).isNull();
+    }
+
+    @Test
     void rejectsPersistedDuplicateBeforeProductSelectionRedisAndFailureFacts() {
         existencePort.exists = true;
         V1CardApiResult result = service.createRechargeOrder(
