@@ -112,7 +112,10 @@ public class V1TokenAuthenticator {
             if (!StringUtils.hasText(orgCode)) {
                 orgCode = optionalText(payload.get("org_code"));
             }
-            if (!StringUtils.hasText(orgCode)) return Optional.empty();
+            // A11 不在 V1 试点范围；此处拒绝已有 token，新 token 由签发用例同样拒绝。
+            if (!StringUtils.hasText(orgCode) || V1OrgAccessPolicy.isDenied(orgCode)) {
+                return Optional.empty();
+            }
             final String trustedOrgCode = orgCode;
             // 详细设计3.1：token只确定可信商户；轮换后请求选择当前密钥，不跟随旧JWT的keyId。
             Optional<V12SigningCredential> credential = credentialStore.get().findCurrent(orgCode)

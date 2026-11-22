@@ -179,6 +179,36 @@ class V1IssueTokenUseCaseServiceTest {
     }
 
     @Test
+    void rejectsDeniedOrgA11WithoutIssuingSigningKeyOrToken() {
+        RecordingTokenStore tokenStore = new RecordingTokenStore();
+        V1MerchantProfilePort profiles = new V1MerchantProfilePort() {
+            @Override
+            public Optional<V1MerchantProfile> findByAppIdAndOrgCode(String appId, String orgCode) {
+                return Optional.empty();
+            }
+
+            @Override
+            public Optional<V1MerchantProfile> findByAppIdAndAppSecret(String appId, String appSecret) {
+                if ("app-a11".equals(appId) && "secret".equals(appSecret)) {
+                    return Optional.of(new V1MerchantProfile(appId, "A11", "AES-KEY-12345678", true, 7L));
+                }
+                return Optional.empty();
+            }
+        };
+        V1IssueTokenUseCaseService service = new V1IssueTokenUseCaseService(
+                profiles, tokenStore, credentials, SETTINGS, CLOCK);
+
+        V1CardApiResult result = service.issueToken("""
+                {"app_id":"app-a11","app_secret":"secret"}
+                """);
+
+        assertThat(result.code()).isEqualTo("401");
+        assertThat(result.msg()).isEqualTo("凭证错误");
+        assertThat(credentials.findCurrent("A11")).isEmpty();
+        assertThat(tokenStore.token).isNull();
+    }
+
+    @Test
     void returnsSystemErrorWhenRedisTokenStoreFails() {
         RecordingTokenStore tokenStore = new RecordingTokenStore();
         tokenStore.storeResult = false;

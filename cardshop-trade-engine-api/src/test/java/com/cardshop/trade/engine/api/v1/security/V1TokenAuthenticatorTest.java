@@ -45,6 +45,34 @@ class V1TokenAuthenticatorTest {
     }
 
     @Test
+    void rejectsDeniedOrgA11EvenWhenTokenAndCredentialAreValid() {
+        V1TokenSettings settings = new V1TokenSettings(
+                "test-secret",
+                "order_token_key:",
+                Duration.ofSeconds(30)
+        );
+        Clock clock = Clock.fixed(Instant.parse("2026-07-05T04:00:00Z"), ZoneOffset.UTC);
+        long exp = clock.instant().plusSeconds(300).getEpochSecond();
+        String jwt = jwt("test-secret", """
+                {"alg":"HS512","typ":"JWT"}
+                """, """
+                {"order_token_key:":"app-a11","orgCode":"A11","keyId":"a11-key","exp":%d}
+                """.formatted(exp));
+
+        var credentials = new com.cardshop.trade.engine.api.v1.V12TestCredentials.Store();
+        credentials.save(new com.cardshop.trade.engine.application.v1.crypto.V12SigningCredential(
+                "a11-key", "A11", com.cardshop.trade.engine.api.v1.V12TestCredentials.KEY));
+        V1TokenStorePort current = new V1TokenStorePort() {
+            public boolean storeIssuedToken(String app, String token, Duration ttl) { return true; }
+            public Optional<String> findIssuedToken(String app) { return Optional.of(jwt); }
+        };
+        V1TokenAuthenticator authenticator = new V1TokenAuthenticator(
+                settings, clock, Optional.of(current), Optional.of(credentials));
+
+        assertThat(authenticator.authenticate(jwt)).isEmpty();
+    }
+
+    @Test
     void rejectsTokensWithInvalidSignature() {
         V1TokenSettings settings = new V1TokenSettings(
                 "right-secret",

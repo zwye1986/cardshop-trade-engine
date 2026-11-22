@@ -1,6 +1,7 @@
 package com.cardshop.trade.engine.api.v1.usecase;
 
 import com.cardshop.trade.engine.api.v1.dto.V1IssueTokenRequest;
+import com.cardshop.trade.engine.api.v1.security.V1OrgAccessPolicy;
 import com.cardshop.trade.engine.api.v1.security.V1TokenAuthenticator;
 import com.cardshop.trade.engine.api.v1.security.V1TokenSettings;
 import com.cardshop.trade.engine.application.v1.IssueV1TokenUseCase;
@@ -74,6 +75,10 @@ public class V1IssueTokenUseCaseService implements IssueV1TokenUseCase {
                 request.appId(),
                 request.appSecret());
         if (merchant.isEmpty() || !merchant.get().enabled()) {
+            return V1CardApiResultStatus.AUTH_FAILED.result();
+        }
+        // A11 不在 V1 试点范围；必须在密钥初始化前拒绝，避免 getToken 自动创建签名密钥。
+        if (V1OrgAccessPolicy.isDenied(merchant.get().orgCode())) {
             return V1CardApiResultStatus.AUTH_FAILED.result();
         }
 
