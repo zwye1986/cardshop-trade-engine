@@ -76,6 +76,10 @@ trade:
       # 生产/预生产禁止打开故障注入。
       enabled: false
     v1:
+      # 五分钟整体等待；仅返回成功/失败，调用方读取超时需覆盖此预算并留网络余量。
+      invalidation-wait-timeout-ms: 300000
+      sign-alg: HMAC-SM3
+      signing-key-encryption-key: ${V1_SIGNING_KEY_ENCRYPTION_KEY:}
       merchant-config-preheat:
         # 默认不写 Redis；联调或灰度商户基线缺失时按白名单显式开启。
         enabled: false

@@ -17,6 +17,51 @@ import org.apache.ibatis.annotations.Param;
 @Mapper
 public interface McOrderMapper extends BaseMapper<McOrderDO> {
 
+    /** 前缀只用于跳过普通订单的额外查询，不是归属证据。参见详细设计「管理端人工录入名创直充」。 */
+    String MANUAL_EXTERNAL_PREFIX = "SG_";
+
+    @org.apache.ibatis.annotations.Select("""
+            select exists(select 1 from recharge_admin_order_route where order_id=#{orderId} and owner='ENGINE'
+              and binary order_id=binary #{orderId} and binary org_code=binary #{org}
+              and binary out_order_sn=binary #{external})
+            """)
+    boolean hasManualEngineClaim(@Param("orderId") String orderId, @Param("org") String org,
+            @Param("external") String external);
+
+    /** 同一落库事务仅补首次录入的账号姓名，不覆盖存量姓名或写普通商户订单。 */
+    @org.apache.ibatis.annotations.Update("""
+            <script>
+            update mc_order o set account_name=(
+              select r.account_name from recharge_admin_order_route r where r.order_id=o.order_Id and r.owner='ENGINE'
+                and binary o.order_Id=binary r.order_id and binary o.org_code=binary r.org_code
+                and binary o.out_orderId=binary r.out_order_sn)
+            where o.order_Id in <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+              and o.trade_engine_owned=1 and o.account_name is null
+              and exists(select 1 from recharge_admin_order_route r where r.order_id=o.order_Id and r.owner='ENGINE'
+                and r.account_name is not null and binary o.order_Id=binary r.order_id
+                and binary o.org_code=binary r.org_code and binary o.out_orderId=binary r.out_order_sn)
+            </script>
+            """)
+    int copyManualAccountNames(@Param("ids") List<String> ids);
+
+    default void projectManualNames(List<McOrderDO> rows) {
+        var ids = rows.stream().filter(row -> row.getOutOrderId().startsWith(MANUAL_EXTERNAL_PREFIX))
+                .map(McOrderDO::getOrderId).toList();
+        if (!ids.isEmpty()) copyManualAccountNames(ids);
+    }
+
+    /** 同商户直充受理/观察，锁定仅用于受理短事务；参见详细设计9.3.2。 */
+    @org.apache.ibatis.annotations.Select("""
+            <script>
+            select order_Id,org_code,out_orderId,product_type,num,account,supplier_channel,
+                   order_status,order_price,fail_code,fail_reason
+            from mc_order where org_code=#{orgCode} and out_orderId=#{outOrderSn} and product_type=1
+            <if test="lock">for update</if>
+            </script>
+            """)
+    McOrderDO selectInvalidationOrder(@Param("orgCode") String orgCode,
+            @Param("outOrderSn") String outOrderSn, @Param("lock") boolean lock);
+
     /**
      * 按直充幂等键写入订单事实，唯一冲突时保持原订单不变。
      */
@@ -47,6 +92,7 @@ public interface McOrderMapper extends BaseMapper<McOrderDO> {
               account,
               coupon_type,
               order_type,
+              trade_engine_owned,
               fail_code,
               fail_reason
             )
@@ -76,6 +122,7 @@ public interface McOrderMapper extends BaseMapper<McOrderDO> {
               #{account},
               #{couponType},
               #{orderType},
+              #{tradeEngineOwned},
               #{failCode},
               #{failReason}
             )
@@ -118,6 +165,7 @@ public interface McOrderMapper extends BaseMapper<McOrderDO> {
               account,
               coupon_type,
               order_type,
+              trade_engine_owned,
               fail_code,
               fail_reason
             )
@@ -149,6 +197,7 @@ public interface McOrderMapper extends BaseMapper<McOrderDO> {
               #{row.account},
               #{row.couponType},
               #{row.orderType},
+              #{row.tradeEngineOwned},
               #{row.failCode},
               #{row.failReason}
             )
@@ -159,6 +208,18 @@ public interface McOrderMapper extends BaseMapper<McOrderDO> {
             """)
     int insertOrderBatchIfAbsent(@Param("rows") List<McOrderDO> rows);
 
+    /** 批量读取不可变主单身份，保持事实写入和恢复路径同一合同；参见详细设计8.2.1。 */
+    @org.apache.ibatis.annotations.Select("""
+            <script>
+            select order_Id,org_code,out_orderId,trade_engine_owned,product_type,order_price
+            from mc_order where order_Id in
+            <foreach collection="orderIds" item="orderId" open="(" separator="," close=")">
+              #{orderId}
+            </foreach>
+            </script>
+            """)
+    List<McOrderDO> selectPersistIdentities(@Param("orderIds") List<String> orderIds);
+
     /**
      * 按平台订单号读取旧表订单事实。
      */
@@ -166,6 +227,14 @@ public interface McOrderMapper extends BaseMapper<McOrderDO> {
         return selectOne(new LambdaQueryWrapper<McOrderDO>()
                 .eq(McOrderDO::getOrderId, orderId)
                 .last("limit 1"));
+    }
+
+    /** 履约写前先锁主单；显式只读裁决字段，不依赖锁外快照。参见详细设计9.8。 */
+    default McOrderDO lockFulfillmentOrder(String orderId) {
+        return selectOne(new LambdaQueryWrapper<McOrderDO>()
+                .select(McOrderDO::getOrderId, McOrderDO::getOrgCode, McOrderDO::getOutOrderId,
+                        McOrderDO::getSupplierChannel, McOrderDO::getOrderPrice, McOrderDO::getOrderStatus)
+                .eq(McOrderDO::getOrderId, orderId).last("for update"));
     }
 
     /**

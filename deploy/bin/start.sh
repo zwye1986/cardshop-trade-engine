@@ -57,19 +57,13 @@ fi
 if [[ -z "${LOG_DIR:-}" ]]; then
   LOG_DIR="$APP_HOME/logs"
 fi
-if [[ -z "${STDOUT_LOG_ENABLED:-}" ]]; then
-  if [[ "$APP_PROFILE" == "prod" ]]; then
-    STDOUT_LOG_ENABLED="false"
-  else
-    STDOUT_LOG_ENABLED="true"
-  fi
-fi
+STDOUT_LOG_ENABLED="${STDOUT_LOG_ENABLED:-true}"
 [[ "$STDOUT_LOG_ENABLED" =~ ^(true|false)$ ]] || fail "STDOUT_LOG_ENABLED must be true or false."
 PID_FILE="$PID_DIR/$APP_NAME-$APP_PROFILE.pid"
 STDOUT_LOG="$LOG_DIR/$APP_NAME-$APP_PROFILE.out"
 # stdout 兜底文件轮转守护的 PID 文件
 ROTATE_PID_FILE="$PID_DIR/$APP_NAME-$APP_PROFILE.rotate.pid"
-# stdout 兜底文件轮转参数：与 logback 主日志策略对齐（按天 + 200MB，保留 90 天）
+# 非生产stdout轮转参数；生产全量留存，不运行copytruncate或超期删除。
 STDOUT_MAX_BYTES=$((200 * 1024 * 1024))
 STDOUT_RETENTION_DAYS=90
 
@@ -125,6 +119,7 @@ REQUIRED_START_ENV_NAMES=(
   SPRING_RABBITMQ_PASSWORD
   SPRING_RABBITMQ_VIRTUAL_HOST
   V1_CARDAPI_JWT_SECRET
+  V1_SIGNING_KEY_ENCRYPTION_KEY
 )
 
 require_not_placeholder() {
@@ -141,6 +136,7 @@ validate_start_environment() {
   require_not_placeholder "NACOS_PASSWORD"
   require_not_placeholder "SPRING_RABBITMQ_PASSWORD"
   require_not_placeholder "V1_CARDAPI_JWT_SECRET"
+  require_not_placeholder "V1_SIGNING_KEY_ENCRYPTION_KEY"
 }
 
 resolve_jar() {
@@ -258,7 +254,7 @@ start_app() {
   export APP_PROFILE SERVER_PORT
   export NACOS_SERVER_ADDR NACOS_USERNAME NACOS_PASSWORD NACOS_NAMESPACE NACOS_GROUP
   export SPRING_RABBITMQ_HOST SPRING_RABBITMQ_PORT SPRING_RABBITMQ_USERNAME SPRING_RABBITMQ_PASSWORD SPRING_RABBITMQ_VIRTUAL_HOST
-  export LEGACY_CARD_SHOP_BASE_URL V1_CARDAPI_JWT_SECRET
+  export LEGACY_CARD_SHOP_BASE_URL V1_CARDAPI_JWT_SECRET V1_SIGNING_KEY_ENCRYPTION_KEY
   # 导出 LOG_DIR，使 application.yml 的 logging.file.path:${LOG_DIR:./logs}
   # 能取到部署脚本约定的日志目录，并注入为 logback 的 LOG_PATH 系统属性
   export LOG_DIR
@@ -266,8 +262,7 @@ start_app() {
   if [[ "$STDOUT_LOG_ENABLED" == "true" ]]; then
     nohup "$JAVA_HOME/bin/java" ${JAVA_OPTS:-} -jar "$jar" >>"$STDOUT_LOG" 2>&1 &
   else
-    # 生产默认禁用 stdout 兜底文件，避免 nohup 创建 cardshop-trade-engine-prod.out。
-    # 业务日志仍由 logback 写入 $LOG_DIR/cardshop-trade-engine.log；早期 JVM 诊断请临时打开 STDOUT_LOG_ENABLED。
+    # 仅在显式关闭时丢弃原生输出；生产环境必须保持开启，参见详细设计「生产环境隔离、日志与域名合同」。
     nohup "$JAVA_HOME/bin/java" ${JAVA_OPTS:-} -jar "$jar" >/dev/null 2>&1 &
   fi
   local app_pid=$!
@@ -280,11 +275,11 @@ start_app() {
   fi
 
   if [[ "$STDOUT_LOG_ENABLED" == "true" ]]; then
-    # 启动 stdout 兜底文件轮转守护：按天 + 200MB copytruncate 轮转，归档保留 90 天。
-    # 后台子 shell 继承本脚本的函数与变量；函数内 trap '' HUP 忽略终端挂断，
-    # 等价 nohup，start.sh 退出后由 init 接管继续运行，随应用进程退出而自退。
-    stdout_rotate_loop "$app_pid" "$STDOUT_LOG" "$LOG_DIR" "$STDOUT_MAX_BYTES" "$STDOUT_RETENTION_DAYS" &
-    echo $! > "$ROTATE_PID_FILE"
+    if [[ "$APP_PROFILE" != "prod" ]]; then
+      # 开发/测试保留原轮转；生产只追加原生输出，避免copytruncate窗口丢行或90天清理。
+      stdout_rotate_loop "$app_pid" "$STDOUT_LOG" "$LOG_DIR" "$STDOUT_MAX_BYTES" "$STDOUT_RETENTION_DAYS" &
+      echo $! > "$ROTATE_PID_FILE"
+    fi
     printf 'Started %s profile=%s pid=%s log=%s\n' "$APP_NAME" "$APP_PROFILE" "$app_pid" "$STDOUT_LOG"
   else
     rm -f "$ROTATE_PID_FILE"

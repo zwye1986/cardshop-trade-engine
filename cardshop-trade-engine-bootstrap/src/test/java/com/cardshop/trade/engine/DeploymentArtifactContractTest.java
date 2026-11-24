@@ -2,13 +2,35 @@ package com.cardshop.trade.engine;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.cardshop.trade.engine.application.recharge.MerchantNotifyClientPort;
+import com.cardshop.trade.engine.application.recharge.MerchantNotifyPreparationService;
+import com.cardshop.trade.engine.application.recharge.MerchantNotifyRequest;
+import com.cardshop.trade.engine.application.recharge.MerchantNotifySendResult;
+import com.cardshop.trade.engine.application.recharge.NotifyDeliveryChannel;
+import com.cardshop.trade.engine.application.recharge.RechargeFulfillmentOrder;
+import com.cardshop.trade.engine.infrastructure.config.TradeEngineInfrastructureConfiguration;
+import com.cardshop.trade.engine.infrastructure.notify.bocom.BocomNotifyProperties;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.boot.logging.LogFile;
+import org.springframework.boot.logging.LoggingInitializationContext;
+import org.springframework.boot.logging.LoggingSystem;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.io.FileSystemResource;
 
 /**
  * 部署交付物契约测试。
@@ -45,6 +67,7 @@ class DeploymentArtifactContractTest {
                 .contains("JDK 21")
                 .contains("cardshop-trade-engine-bootstrap")
                 .contains("cardshop-trade-engine-dev.example.yaml")
+                .contains("cardshop-trade-engine-bocom-a35.test.yaml")
                 .contains("zip")
                 .doesNotContain("deploy/config/.dev.env")
                 .doesNotContain("deploy/config/.test.env")
@@ -109,7 +132,7 @@ class DeploymentArtifactContractTest {
         assertThat(guideText)
                 .contains("cardshop-trade-engine-dev.yaml")
                 .contains("cardshop_test")
-                .contains("legacy cardshop dev Redis settings")
+                .contains("开发与测试环境部署说明")
                 .contains("config/.<profile>.env")
                 .contains("./bin/start.sh start dev")
                 .contains("NACOS_PASSWORD='<nacos-password-if-it-contains-shell-metacharacters>'")
@@ -147,6 +170,64 @@ class DeploymentArtifactContractTest {
                 .doesNotContain("SPRING_RABBITMQ_USERNAME:admin_cardshop");
     }
 
+    /** A35按用户要求启用发送，但缺失TLS或凭据仍须暂缓三类通知；参见详细设计「交行 2104 通知实施细化」。 */
+    @Test
+    void a35TestConfigurationEnablesDeliveryButWaitsForMissingCredentials() throws IOException {
+        Path configuration = repositoryRoot().resolve("deploy/nacos/cardshop-trade-engine-bocom-a35.test.yaml");
+        assertThat(configuration).exists().isRegularFile();
+        var sources = new YamlPropertySourceLoader().load("a35-bank-test", new FileSystemResource(configuration));
+        new ApplicationContextRunner().withUserConfiguration(TradeEngineInfrastructureConfiguration.class)
+                .withInitializer(context -> {
+                    // 该交付物在未注入任何真实密钥/TLS路径时也应能安全装配，不能依赖开发机环境。
+                    context.getEnvironment().getPropertySources().remove("systemEnvironment");
+                    context.getEnvironment().getPropertySources().remove("systemProperties");
+                    sources.forEach(source -> context.getEnvironment().getPropertySources().addLast(source));
+                })
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    var settings = context.getBean(BocomNotifyProperties.class);
+                    assertThat(settings.isEnabled()).isTrue();
+                    assertThat(settings.getTlsTrustCertificatePath()).isEmpty();
+                    assertThat(settings.getMerchants()).containsOnlyKeys("A35");
+                    var merchant = settings.getMerchants().get("A35");
+                    assertThat(merchant.getAppId()).isEqualTo("appogvxz202610210001z");
+                    assertThat(merchant.getProtocol()).isEqualTo("JHISV202610210001");
+                    assertThat(merchant.getSignatureAlgorithm()).isEqualTo("SM2");
+                    assertThat(merchant.getGatewayUrl())
+                            .isEqualTo("https://open.test.bankcomm.com:9443/api/trade/J_IEP_001_2104/v1");
+                    assertThat(settings.getCredentials().get(merchant.getPrivateKeyRef()).getPrivateKey()).isEmpty();
+                    assertThat(settings.getCredentials().get(merchant.getBankPublicKeyRef()).getBankPublicKey()).isEmpty();
+                    assertThat(settings.getCredentials().values()).allSatisfy(credential -> {
+                        assertThat(credential.getOrgCode()).isEqualTo("A35");
+                        assertThat(credential.getAppId()).isEqualTo("appogvxz202610210001z");
+                        assertThat(credential.getSignatureAlgorithm()).isEqualTo("SM2");
+                    });
+
+                    var preparation = context.getBean(MerchantNotifyPreparationService.class);
+                    var order = new RechargeFulfillmentOrder("SYNTHETIC-ORDER", "SYNTHETIC-OUT", "A35", "synthetic",
+                            "P", "C", "MINISO", 137, "", 12, "DB_PERSISTED", "PASSED", true, true);
+                    var tasks = List.of(preparation.orderStatus(order, "12", 10).orElseThrow(),
+                            preparation.cancelled(order, Instant.parse("2026-10-26T03:30:00Z"), 10).orElseThrow(),
+                            preparation.redeemed(order, "synthetic-redemption", LocalDateTime.of(2026, 10, 26, 11, 20), 10)
+                                    .orElseThrow());
+                    var json = new ObjectMapper();
+                    assertThat(json.readTree(tasks.get(0).encodedPayload()).path("operate_type").asText()).isEqualTo("1");
+                    assertThat(json.readTree(tasks.get(1).encodedPayload()).path("operate_type").asText()).isEqualTo("3");
+                    assertThat(json.readTree(tasks.get(2).encodedPayload()).path("operate_type").asText()).isEqualTo("2");
+                    for (var task : tasks) {
+                        assertThat(task.deliveryChannel()).isEqualTo(NotifyDeliveryChannel.BOCOM_OPENAPI);
+                        assertThat(task.payload()).doesNotContainKeys("sign", "keyId");
+                        var request = new MerchantNotifyRequest(task.taskId(), task.notifyUrl(), json.writeValueAsString(task.payload()),
+                                task.orgCode(), task.orderId(), task.outOrderSn(), task.deliveryChannel(),
+                                json.writeValueAsString(task.routeSnapshot()), task.encodedPayload(), 1, "offline-worker",
+                                LocalDateTime.of(2026, 10, 26, 12, 0), task.notifyType(), task.bizStatus());
+                        var result = context.getBean(MerchantNotifyClientPort.class).send(request);
+                        assertThat(result.disposition()).isEqualTo(MerchantNotifySendResult.Disposition.DEFERRED);
+                        assertThat(result.errorMessage()).isEqualTo("BANK_FROZEN_CREDENTIAL_UNAVAILABLE");
+                    }
+                });
+    }
+
     @Test
     void startScriptKeepsSecretsOutOfJvmArgumentsAndExportsEnvironment(@TempDir Path tempDir) throws Exception {
         Path root = repositoryRoot();
@@ -176,6 +257,7 @@ class DeploymentArtifactContractTest {
                   printf 'NACOS_PASSWORD=%s\\n' "${NACOS_PASSWORD:-}"
                   printf 'SPRING_RABBITMQ_PASSWORD=%s\\n' "${SPRING_RABBITMQ_PASSWORD:-}"
                   printf 'V1_CARDAPI_JWT_SECRET=%s\\n' "${V1_CARDAPI_JWT_SECRET:-}"
+                  printf 'V1_SIGNING_KEY_ENCRYPTION_KEY=%s\\n' "${V1_SIGNING_KEY_ENCRYPTION_KEY:-}"
                 } > "$JAVA_ENV_FILE"
                 while true; do sleep 1; done
                 """);
@@ -198,6 +280,7 @@ class DeploymentArtifactContractTest {
                 SPRING_RABBITMQ_VIRTUAL_HOST=cardshop-trade-dev
                 LEGACY_CARD_SHOP_BASE_URL=http://legacy.example
                 V1_CARDAPI_JWT_SECRET=jwt-secret-for-test
+                V1_SIGNING_KEY_ENCRYPTION_KEY=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8
                 JAVA_ARGS_FILE='%s'
                 JAVA_ENV_FILE='%s'
                 """.formatted(fakeJdk, javaArgsFile, javaEnvFile));
@@ -213,6 +296,7 @@ class DeploymentArtifactContractTest {
                     .doesNotContain("secret-for-test")
                     .doesNotContain("rabbit-secret")
                     .doesNotContain("jwt-secret-for-test")
+                    .doesNotContain("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
                     .doesNotContain("--spring.profiles.active")
                     .doesNotContain("--server.port");
 
@@ -223,7 +307,8 @@ class DeploymentArtifactContractTest {
                     .contains("NACOS_SERVER_ADDR=nacos.example:8848")
                     .contains("NACOS_PASSWORD=secret-for-test")
                     .contains("SPRING_RABBITMQ_PASSWORD=rabbit-secret")
-                    .contains("V1_CARDAPI_JWT_SECRET=jwt-secret-for-test");
+                    .contains("V1_CARDAPI_JWT_SECRET=jwt-secret-for-test")
+                    .contains("V1_SIGNING_KEY_ENCRYPTION_KEY=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8");
         } finally {
             if (Files.exists(appHome.resolve("run/cardshop-trade-engine-dev.pid"))) {
                 runScript(appHome, "stop", "dev");
@@ -232,7 +317,7 @@ class DeploymentArtifactContractTest {
     }
 
     @Test
-    void prodProfileDisablesStdoutFallbackFileByDefault(@TempDir Path tempDir) throws Exception {
+    void prodProfileRetainsStdoutWithoutTruncationOrCleanup(@TempDir Path tempDir) throws Exception {
         Path root = repositoryRoot();
         Path appHome = tempDir.resolve("app-home");
         Path fakeJdk = tempDir.resolve("fake-jdk");
@@ -252,6 +337,8 @@ class DeploymentArtifactContractTest {
                   exit 0
                 fi
                 printf 'started\\n' > "$JAVA_STARTED_FILE"
+                printf 'native-stdout\\n'
+                printf 'native-stderr\\n' >&2
                 while true; do sleep 1; done
                 """);
         fakeJdk.resolve("bin/java").toFile().setExecutable(true);
@@ -272,21 +359,59 @@ class DeploymentArtifactContractTest {
                 SPRING_RABBITMQ_VIRTUAL_HOST=cardshop-trade-prod
                 LEGACY_CARD_SHOP_BASE_URL=http://legacy.example
                 V1_CARDAPI_JWT_SECRET=jwt-secret-for-test
+                V1_SIGNING_KEY_ENCRYPTION_KEY=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8
                 JAVA_STARTED_FILE='%s'
                 """.formatted(fakeJdk, javaStartedFile));
 
+        Files.createDirectories(appHome.resolve("logs"));
+        Path stdout = appHome.resolve("logs/cardshop-trade-engine-prod.out");
+        Files.writeString(stdout, "previous-process-output\n");
         try {
             String startOutput = runScript(appHome, "start", "prod");
             assertThat(startOutput)
                     .contains("Started cardshop-trade-engine profile=prod")
-                    .contains("stdout=disabled")
-                    .doesNotContain("cardshop-trade-engine-prod.out");
+                    .contains("cardshop-trade-engine-prod.out")
+                    .doesNotContain("stdout=disabled");
             assertThat(javaStartedFile).exists();
-            assertThat(appHome.resolve("logs/cardshop-trade-engine-prod.out")).doesNotExist();
+            assertThat(Files.readString(stdout))
+                    .contains("previous-process-output", "native-stdout", "native-stderr");
             assertThat(appHome.resolve("run/cardshop-trade-engine-prod.rotate.pid")).doesNotExist();
         } finally {
             if (Files.exists(appHome.resolve("run/cardshop-trade-engine-prod.pid"))) {
                 runScript(appHome, "stop", "prod");
+            }
+        }
+    }
+
+    @Test
+    void prodLoggingRetainsArchivesWhileTestKeepsItsExistingWindow(@TempDir Path tempDir) {
+        var logging = LoggingSystem.get(getClass().getClassLoader());
+        String oldPath = System.getProperty("LOG_PATH");
+        try {
+            for (String profile : List.of("prod", "test")) {
+                var environment = new StandardEnvironment();
+                environment.setActiveProfiles(profile);
+                environment.getPropertySources().addFirst(new MapPropertySource("log-test",
+                        Map.of("logging.file.path", tempDir.resolve(profile).toString())));
+                logging.beforeInitialize();
+                logging.initialize(new LoggingInitializationContext(environment),
+                        "classpath:logback-spring.xml", LogFile.get(environment));
+                var context = (ch.qos.logback.classic.LoggerContext) LoggerFactory.getILoggerFactory();
+                var appender = (ch.qos.logback.core.rolling.RollingFileAppender<?>) context
+                        .getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME).getAppender("FILE");
+                var policy = (ch.qos.logback.core.rolling.TimeBasedRollingPolicy<?>) appender.getRollingPolicy();
+                assertThat(appender.isStarted()).isTrue();
+                assertThat(appender.isAppend()).isTrue();
+                assertThat(policy.getMaxHistory()).isEqualTo(profile.equals("prod") ? 0 : 90);
+                assertThat(policy.isCleanHistoryOnStart()).isEqualTo(!profile.equals("prod"));
+                logging.cleanUp();
+            }
+        } finally {
+            logging.cleanUp();
+            if (oldPath == null) {
+                System.clearProperty("LOG_PATH");
+            } else {
+                System.setProperty("LOG_PATH", oldPath);
             }
         }
     }

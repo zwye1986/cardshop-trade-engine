@@ -3,7 +3,7 @@ package com.cardshop.trade.engine.api.v1.usecase;
 import com.cardshop.trade.engine.api.v1.codec.V1RequestBodyCodec;
 import com.cardshop.trade.engine.api.v1.protocol.V1ProtocolPrecheckService;
 import com.cardshop.trade.engine.api.v1.protocol.V1ProtocolSettings;
-import com.cardshop.trade.engine.api.v1.security.V1Sm3SignatureVerifier;
+import com.cardshop.trade.engine.api.v1.security.V12SignatureVerifier;
 import com.cardshop.trade.engine.api.v1.security.V1TimestampSettings;
 import com.cardshop.trade.engine.api.v1.security.V1TimestampValidator;
 import com.cardshop.trade.engine.application.recharge.AcceptAnomalyRecord;
@@ -70,27 +70,117 @@ class V1CreateRechargeOrderUseCaseServiceTest {
 
     private final CapturingAcceptPort acceptPort = new CapturingAcceptPort();
     private final RecordingProductConfigPreheatPort productConfigPreheatPort = new RecordingProductConfigPreheatPort();
+    private final RecordingExistencePort existencePort = new RecordingExistencePort();
+    private int productSelections;
     private final V1CreateRechargeOrderUseCaseService service = new V1CreateRechargeOrderUseCaseService(
             precheckService(),
             new RequestHashCanonicalizer(),
-            (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "AES-KEY", true, 7L)),
-            (orgCode, productId, account) -> V1ProductSelection.passed(
-                    productId,
-                    "73301289",
-                    "TF_KA",
-                    "话费50元",
-                    "codekey",
-                    1,
-                    5200L,
-                    5000L,
-                    4900L,
-                    11L),
+            (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "", true, 7L)),
+            (orgCode, productId, account) -> {
+                productSelections++;
+                return V1ProductSelection.passed(
+                        productId,
+                        "73301289",
+                        "TF_KA",
+                        "话费50元",
+                        "codekey",
+                        1,
+                        5200L,
+                        5000L,
+                        4900L,
+                        11L);
+            },
             acceptPort,
             productConfigPreheatPort,
             () -> "202607051337458961474292",
             CLOCK,
             new V1RechargeAcceptSettings(Duration.ofMinutes(5)),
-            SYNC_EXECUTOR);
+            SYNC_EXECUTOR,
+            existencePort);
+
+    @Test
+    void adminUsesClaimedIdSelectedPriceAndLocalNonceAndNeverAcknowledgesForeignDuplicate() {
+        var cmd = new AdminMinisoCreate("A35", "app", "SG_test", "A202611210101010000000001", "parent", "13800000000", 1);
+        var product = V1ProductSelection.passed("parent", "child", "MINISO", "券", "codekey", 1, 321L, 500L, 300L, 7L)
+                .withSupplierBatchId("987");
+        var policy = org.mockito.Mockito.mock(AdminMinisoCreate.Policy.class);
+        var adminService = new V1CreateRechargeOrderUseCaseService(precheckService(), new RequestHashCanonicalizer(),
+                (app, org) -> Optional.of(new V1MerchantProfile(app, org, "", true, 1L)), (org, parent, account) -> product,
+                acceptPort, () -> { throw new AssertionError("人工单不能生成另一个平台号"); }, CLOCK,
+                new V1RechargeAcceptSettings(Duration.ofMinutes(5)), SYNC_EXECUTOR, existencePort);
+        assertThat(adminService.createAdminMinisoOrder(cmd, policy).toCompletableFuture().join().code()).isEqualTo("401");
+        assertThat(acceptPort.lastCommand).isNull();
+        org.mockito.Mockito.when(policy.owns(cmd)).thenReturn(true);
+        acceptPort.nextResult = new AcceptRechargeOrderResult(AcceptRechargeOrderStatus.ACCEPTED, cmd.orderId(), "PASSED",
+                "", "", true, true, 1);
+        assertThat(adminService.createAdminMinisoOrder(cmd, policy).toCompletableFuture().join().data())
+                .isEqualTo(Map.of("order_sn", cmd.orderId(), "out_order_sn", cmd.outOrderSn()));
+        assertThat(acceptPort.lastCommand.orderId()).isEqualTo(cmd.orderId());
+        assertThat(acceptPort.lastCommand.orderAmountCent()).isEqualTo(321L);
+        assertThat(acceptPort.lastCommand.nonceStr()).matches("[0-9a-f]{32}");
+        assertThat(acceptPort.lastCommand.supplierBatchId()).isEqualTo("987");
+        acceptPort.nextResult = new AcceptRechargeOrderResult(AcceptRechargeOrderStatus.DUPLICATE, "another", "", "", "", false, false, 0);
+        assertThat(adminService.createAdminMinisoOrder(cmd, policy).toCompletableFuture().join().code()).isEqualTo("505");
+        org.mockito.Mockito.when(policy.check(cmd, product)).thenReturn(com.cardshop.trade.engine.application.v1.V1CardApiResultStatus.BUSINESS_FAILED.result("限额"));
+        acceptPort.lastCommand = null;
+        assertThat(adminService.createAdminMinisoOrder(cmd, policy).toCompletableFuture().join().code()).isEqualTo("503");
+        assertThat(acceptPort.lastCommand).isNull();
+    }
+
+    @Test
+    void rejectsPersistedDuplicateBeforeProductSelectionRedisAndFailureFacts() {
+        existencePort.exists = true;
+        V1CardApiResult result = service.createRechargeOrder(
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36",
+                        validRawBody("OUT-OLD", "nonce-12345678901234567890123456", 2)))
+                .toCompletableFuture().join();
+
+        assertThat(result.code()).isEqualTo("505");
+        assertThat(result.msg()).isEqualTo("订单号重复");
+        assertThat(existencePort.identity).isEqualTo("A36/OUT-OLD");
+        assertThat(acceptPort.lastCommand).isNull();
+        assertThat(productConfigPreheatPort.selection).isNull();
+        assertThat(productSelections).isZero();
+    }
+
+    @Test
+    void closesCreateBeforeRedisAndFailureFactsWhenPersistenceIsUnavailable() {
+        existencePort.failure = new IllegalStateException("database unavailable");
+        V1CardApiResult result = service.createRechargeOrder(
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36",
+                        validRawBody("OUT-DB-DOWN", "nonce-12345678901234567890123456", 1)))
+                .toCompletableFuture().join();
+
+        assertThat(result.code()).isEqualTo("500");
+        assertThat(acceptPort.lastCommand).isNull();
+        assertThat(productConfigPreheatPort.selection).isNull();
+        assertThat(productSelections).isZero();
+    }
+
+    @Test
+    void recordsDedicatedPersistentLookupLatencyEvenWhenCheckFailsClosed() {
+        var stages = new java.util.LinkedHashMap<String, Duration>();
+        var publisher = new RecordingPersistPublisher();
+        var localService = new V1CreateRechargeOrderUseCaseService(
+                precheckService(), new RequestHashCanonicalizer(),
+                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "", false, 7L)),
+                (orgCode, productId, account) -> { throw new AssertionError("占用检查前不能选品"); },
+                acceptPort, new RecordingReliabilityPort(), publisher, AcceptAnomalyRecordPort.noop(),
+                RedisHaGuardPort.noop(), V1ProductConfigPreheatPort.noop(), () -> "unused", CLOCK,
+                new V1RechargeAcceptSettings(Duration.ofMinutes(5)), SYNC_EXECUTOR,
+                (com.cardshop.trade.engine.application.v1.V1CreateOrderStageObserver) stages::put,
+                (orgCode, outOrderSn) -> { throw new IllegalStateException("database unavailable"); });
+
+        var response = localService.createRechargeOrder(com.cardshop.trade.engine.api.v1.V12TestCredentials.command(
+                "app-gray", "A36", validRawBody("OUT-OBSERVE", "nonce-12345678901234567890123456", 2)))
+                .toCompletableFuture().join();
+
+        assertThat(response.code()).isEqualTo("500");
+        assertThat(stages).containsKeys("persisted_existence", "prepare", "sync_total");
+        assertThat(stages.get("persisted_existence")).isPositive();
+        assertThat(acceptPort.lastCommand).isNull();
+        assertThat(publisher.publishCalls).isZero();
+    }
 
     @Test
     void acceptsValidCreateRequestAndBuildsRedisCommandFromLegacyV1Fields() {
@@ -105,7 +195,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 1L);
 
         V1CardApiResult result = service.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-1001", "nonce-12345678901234567890123456", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-1001", "nonce-12345678901234567890123456", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("200");
@@ -117,6 +207,8 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 .containsEntry("out_order_sn", "OUT-1001");
         assertThat(acceptPort.lastCommand).isNotNull();
         assertThat(acceptPort.lastCommand.orgCode()).isEqualTo("A36");
+        assertThat(java.util.Arrays.stream(acceptPort.lastCommand.getClass().getRecordComponents())
+                .map(java.lang.reflect.RecordComponent::getName)).doesNotContain("signingKeyId");
         assertThat(acceptPort.lastCommand.productId()).isEqualTo("73301280");
         assertThat(acceptPort.lastCommand.selectedProductId()).isEqualTo("73301289");
         assertThat(acceptPort.lastCommand.orderAmountCent()).isEqualTo(5200L);
@@ -133,12 +225,13 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         String rawBody = validRawBody("OUT-1002", "nonce-12345678901234567890123457", 1)
                 .replaceFirst("\"sign\"\\s*:\\s*\"[0-9a-f]+\"", "\"sign\": \"bad-sign\"");
 
-        V1CardApiResult result = service.createRechargeOrder(new V1MerchantCommand("app-gray", "A36", rawBody))
+        V1CardApiResult result = service.createRechargeOrder(com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", rawBody))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("501");
         assertThat(result.msg()).isEqualTo("验签不合规！");
         assertThat(acceptPort.lastCommand).isNull();
+        assertThat(existencePort.identity).isNull();
     }
 
     @Test
@@ -149,7 +242,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         logger.addAppender(appender);
         try {
             V1CardApiResult result = service.createRechargeOrder(
-                            new V1MerchantCommand(
+                            com.cardshop.trade.engine.api.v1.V12TestCredentials.command(
                                     "app-gray",
                                     "A36",
                                     rawBody("OUT-BAD-NOTIFY", "nonce-12345678901234567890123447", 1, "http://[")))
@@ -159,6 +252,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
             assertThat(result.code()).isEqualTo("506");
             assertThat(result.msg()).isEqualTo("notify_url格式不正确");
             assertThat(acceptPort.lastCommand).isNull();
+            assertThat(existencePort.identity).isNull();
             assertThat(appender.list)
                     .extracting(ILoggingEvent::getLevel)
                     .doesNotContain(Level.ERROR);
@@ -181,7 +275,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 1L);
 
         V1CardApiResult result = service.createRechargeOrder(
-                        new V1MerchantCommand(
+                        com.cardshop.trade.engine.api.v1.V12TestCredentials.command(
                                 "app-gray",
                                 "A36",
                                 rawBody("OUT-NO-NOTIFY", "nonce-12345678901234567890123448", 1, "")))
@@ -207,7 +301,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 0L);
 
         V1CardApiResult result = service.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-1003", "nonce-12345678901234567890123458", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-1003", "nonce-12345678901234567890123458", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("505");
@@ -229,7 +323,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = new V1CreateRechargeOrderUseCaseService(
                 precheckService(),
                 new RequestHashCanonicalizer(),
-                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "AES-KEY", true, 7L)),
+                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "", true, 7L)),
                 (orgCode, productId, account) -> V1ProductSelection.failed(
                         productId,
                         "PRODUCT_NO_PERMISSION",
@@ -239,10 +333,11 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 () -> "202607051337458961474292",
                 CLOCK,
                 new V1RechargeAcceptSettings(Duration.ofMinutes(5)),
-                SYNC_EXECUTOR);
+                SYNC_EXECUTOR,
+                (orgCode, outOrderSn) -> false);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-1004", "nonce-12345678901234567890123459", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-1004", "nonce-12345678901234567890123459", 1)))
                 .toCompletableFuture().join();
 
         assertThat(localAcceptPort.lastCommand).isNotNull();
@@ -269,7 +364,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = new V1CreateRechargeOrderUseCaseService(
                 precheckService(),
                 new RequestHashCanonicalizer(),
-                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "AES-KEY", true, 7L)),
+                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "", true, 7L)),
                 (orgCode, productId, account) -> new V1ProductSelection(
                         productId,
                         "80100023",
@@ -290,10 +385,11 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 () -> "202607051337458961474292",
                 CLOCK,
                 new V1RechargeAcceptSettings(Duration.ofMinutes(5)),
-                SYNC_EXECUTOR);
+                SYNC_EXECUTOR,
+                (orgCode, outOrderSn) -> false);
 
         localService.createRechargeOrder(
-                        new V1MerchantCommand("app-gray", "A36", validRawBody(
+                        com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody(
                                 "OUT-RESOLVED-FAIL",
                                 "nonce-12345678901234567890123460",
                                 1)))
@@ -311,7 +407,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = new V1CreateRechargeOrderUseCaseService(
                 precheckService(),
                 new RequestHashCanonicalizer(),
-                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "AES-KEY", true, 7L)),
+                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "", true, 7L)),
                 (orgCode, productId, account) -> {
                     throw new V1ProductCacheUnavailableException("hard stale refresh failed");
                 },
@@ -320,10 +416,11 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 () -> "202607051337458961474292",
                 CLOCK,
                 new V1RechargeAcceptSettings(Duration.ofMinutes(5)),
-                SYNC_EXECUTOR);
+                SYNC_EXECUTOR,
+                (orgCode, outOrderSn) -> false);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                        new V1MerchantCommand("app-gray", "A36", validRawBody(
+                        com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody(
                                 "OUT-CACHE-HARD-STALE",
                                 "nonce-12345678901234567890123461",
                                 1)))
@@ -344,7 +441,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = new V1CreateRechargeOrderUseCaseService(
                 precheckService(),
                 new RequestHashCanonicalizer(),
-                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "AES-KEY", true, 7L)),
+                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "", true, 7L)),
                 (orgCode, productId, account) -> V1ProductSelection.passed(
                         productId, "80100023", "MINISO", "名创直充100", "codekey",
                         1, 10000L, 10000L, 9000L, 1L),
@@ -353,10 +450,11 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 () -> "202607051337458961474292",
                 CLOCK,
                 new V1RechargeAcceptSettings(Duration.ofMinutes(5)),
-                SYNC_EXECUTOR);
+                SYNC_EXECUTOR,
+                (orgCode, outOrderSn) -> false);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                        new V1MerchantCommand("app-gray", "A36", validRawBody(
+                        com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody(
                                 "OUT-CACHE-REPAIR-FAIL",
                                 "nonce-12345678901234567890123462",
                                 1)))
@@ -383,7 +481,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = service(localAcceptPort, new RecordingReliabilityPort(), new RecordingPersistPublisher());
 
         V1CardApiResult result = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-EMPTY-FAIL", "nonce-12345678901234567890123449", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-EMPTY-FAIL", "nonce-12345678901234567890123449", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("503");
@@ -402,18 +500,23 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         var localService = new V1CreateRechargeOrderUseCaseService(
                 precheckService(),
                 new RequestHashCanonicalizer(),
-                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "AES-KEY", true, 7L)),
+                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "", true, 7L)),
                 (orgCode, productId, account) -> V1ProductSelection.passed(
                         productId, productId, "TF_KA", "话费50元", "codekey", 1, 5200L, 5000L, 4900L, 11L),
                 localAcceptPort,
                 () -> "202607051337458961474292",
                 CLOCK,
                 new V1RechargeAcceptSettings(Duration.ofMinutes(5)),
-                recordingExecutor);
+                recordingExecutor,
+                (orgCode, outOrderSn) -> {
+                    assertThat(Thread.currentThread().getName()).isEqualTo(executorThread.get());
+                    assertThat(Thread.currentThread().getName()).isNotEqualTo("main");
+                    return false;
+                });
 
         try {
             localService.createRechargeOrder(
-                    new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-ASYNC", "nonce-12345678901234567890123450", 1)))
+                    com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-ASYNC", "nonce-12345678901234567890123450", 1)))
                     .toCompletableFuture().join();
         } finally {
             realExecutor.shutdown();
@@ -434,7 +537,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = service(localAcceptPort, reliabilityPort, publisher);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-MQ-OFF", "nonce-12345678901234567890123451", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-MQ-OFF", "nonce-12345678901234567890123451", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("500");
@@ -459,7 +562,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 redisHaGuard);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-REDIS-GUARD", "nonce-12345678901234567890123460", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-REDIS-GUARD", "nonce-12345678901234567890123460", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("500");
@@ -477,7 +580,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = service(localAcceptPort, reliabilityPort, publisher);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-RELIABLE", "nonce-12345678901234567890123452", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-RELIABLE", "nonce-12345678901234567890123452", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("200");
@@ -493,8 +596,12 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 .containsEntry("product_type", 1)
                 .containsEntry("coupon_type", "codekey")
                 .containsEntry("supplier_channel", "TF_KA")
+                .containsEntry("supplier_batch_id", "100023")
                 .containsEntry("request_hash_version", "v1")
-                .containsEntry("request_hash_alg", "SHA-256");
+                .containsEntry("request_hash_alg", "SHA-256")
+                .doesNotContainKey("signing_key_id");
+        assertThat(com.cardshop.trade.engine.application.recharge.PersistOrderSnapshot
+                .fromInitialSnapshot(publisher.lastMessage).supplierBatchId()).isEqualTo("100023");
         assertThat(reliabilityPort.lastPersistMessageId).isEqualTo(publisher.lastMessage.messageId());
     }
 
@@ -515,7 +622,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = service(localAcceptPort, reliabilityPort, publisher);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                        new V1MerchantCommand(
+                        com.cardshop.trade.engine.api.v1.V12TestCredentials.command(
                                 "app-gray",
                                 "A36",
                                 validRawBody("OUT-CONFIG-CHANGED", "nonce-12345678901234567890123461", 1)))
@@ -551,7 +658,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = service(localAcceptPort, reliabilityPort, publisher);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-WAIT-FAIL", "nonce-12345678901234567890123453", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-WAIT-FAIL", "nonce-12345678901234567890123453", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("500");
@@ -579,7 +686,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 redisHaGuard);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-WAIT-UNKNOWN", "nonce-12345678901234567890123455", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-WAIT-UNKNOWN", "nonce-12345678901234567890123455", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("500");
@@ -611,7 +718,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = service(localAcceptPort, reliabilityPort, publisher, anomalyPort);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-WAIT-RECORD-FAIL", "nonce-12345678901234567890123456", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-WAIT-RECORD-FAIL", "nonce-12345678901234567890123456", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("500");
@@ -637,7 +744,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 dbExecutor);
 
         CompletableFuture<V1CardApiResult> response = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-WAIT-NO-BLOCK", "nonce-12345678901234567890123458", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-WAIT-NO-BLOCK", "nonce-12345678901234567890123458", 1)))
                 .toCompletableFuture();
 
         V1CardApiResult result = response.get(200, TimeUnit.MILLISECONDS);
@@ -670,7 +777,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = service(localAcceptPort, reliabilityPort, publisher, anomalyPort);
 
         localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-WAIT-NO-ORDER-ID", "nonce-12345678901234567890123459", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-WAIT-NO-ORDER-ID", "nonce-12345678901234567890123459", 1)))
                 .toCompletableFuture().join();
 
         assertThat(anomalyPort.lastRecord).isNotNull();
@@ -700,7 +807,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
 
         try {
             V1CardApiResult result = localService.createRechargeOrder(
-                    new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-WAIT-THREAD", "nonce-12345678901234567890123457", 1)))
+                    com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-WAIT-THREAD", "nonce-12345678901234567890123457", 1)))
                     .toCompletableFuture().join();
 
             assertThat(result.msg()).isEqualTo("系统繁忙，请稍后查询订单状态");
@@ -723,7 +830,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         V1CreateRechargeOrderUseCaseService localService = service(localAcceptPort, reliabilityPort, publisher);
 
         V1CardApiResult result = localService.createRechargeOrder(
-                new V1MerchantCommand("app-gray", "A36", validRawBody("OUT-MQ-NACK", "nonce-12345678901234567890123454", 1)))
+                com.cardshop.trade.engine.api.v1.V12TestCredentials.command("app-gray", "A36", validRawBody("OUT-MQ-NACK", "nonce-12345678901234567890123454", 1)))
                 .toCompletableFuture().join();
 
         assertThat(result.code()).isEqualTo("500");
@@ -737,7 +844,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         return new V1ProtocolPrecheckService(
                 new V1RequestBodyCodec(),
                 new V1TimestampValidator(new V1TimestampSettings(Duration.ofSeconds(300)), CLOCK),
-                new V1Sm3SignatureVerifier(),
+                new V12SignatureVerifier(),
                 new V1ProtocolSettings(false));
     }
 
@@ -784,7 +891,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
         return new V1CreateRechargeOrderUseCaseService(
                 precheckService(),
                 new RequestHashCanonicalizer(),
-                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "AES-KEY", true, 7L)),
+                (appId, orgCode) -> Optional.of(new V1MerchantProfile(appId, orgCode, "", true, 7L)),
                 (orgCode, productId, account) -> V1ProductSelection.passed(
                         productId,
                         productId,
@@ -795,7 +902,7 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                         5200L,
                         5000L,
                         4900L,
-                        11L),
+                        11L).withSupplierBatchId("100023"),
                 acceptPort,
                 reliabilityPort,
                 publisher,
@@ -804,7 +911,8 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                 () -> "202607051337458961474292",
                 CLOCK,
                 new V1RechargeAcceptSettings(Duration.ofMinutes(5)),
-                tradeDbTaskExecutor);
+                tradeDbTaskExecutor,
+                (orgCode, outOrderSn) -> false);
     }
 
     private static String validRawBody(String outOrderSn, String nonceStr, int num) {
@@ -812,9 +920,9 @@ class V1CreateRechargeOrderUseCaseServiceTest {
     }
 
     private static String rawBody(String outOrderSn, String nonceStr, int num, String notifyUrl) {
-        String signSource = "account=18186222336,aesKey=AES-KEY,nonce_str=%s,notify_url=%s,num=%d,"
+        String signSource = "account=18186222336,nonce_str=%s,notify_url=%s,num=%d,"
                 + "out_order_sn=%s,product_id=73301280,timestamp=1783224958";
-        String sign = new V1Sm3SignatureVerifier().digestHex(signSource.formatted(nonceStr, notifyUrl, num, outOrderSn));
+        String sign = com.cardshop.trade.engine.api.v1.V12TestCredentials.signSource(signSource.formatted(nonceStr, notifyUrl, num, outOrderSn));
         return """
                 {
                   "product_id": "73301280",
@@ -829,6 +937,20 @@ class V1CreateRechargeOrderUseCaseServiceTest {
                   "sign": "%s"
                 }
                 """.formatted(outOrderSn, nonceStr, notifyUrl, num, sign);
+    }
+
+    private static final class RecordingExistencePort implements com.cardshop.trade.engine.application.v1.RechargeOrderExistencePort {
+
+        private boolean exists;
+        private String identity;
+        private RuntimeException failure;
+
+        @Override
+        public boolean existsPersistedOrder(String orgCode, String outOrderSn) {
+            identity = orgCode + "/" + outOrderSn;
+            if (failure != null) throw failure;
+            return exists;
+        }
     }
 
     private static final class CapturingAcceptPort implements AcceptRechargeOrderPort {

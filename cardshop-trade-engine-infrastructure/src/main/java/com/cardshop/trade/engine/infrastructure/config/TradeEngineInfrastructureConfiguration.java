@@ -1,5 +1,13 @@
 package com.cardshop.trade.engine.infrastructure.config;
 
+import com.cardshop.trade.engine.infrastructure.persistence.MybatisRechargeOrderFundsAdapter;
+import com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort;
+import com.cardshop.trade.engine.infrastructure.persistence.MinisoReceiptStore;
+import com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoCouponGuardMapper;
+import com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoReceiptMapper;
+import com.cardshop.trade.engine.infrastructure.supplier.MinisoRoutingSupplierGateway;
+import com.cardshop.trade.engine.infrastructure.supplier.miniso.MinisoHttpClient;
+import com.cardshop.trade.engine.infrastructure.supplier.miniso.MinisoRechargeSupplierGatewayAdapter;
 import com.cardshop.trade.engine.application.recharge.AcceptRechargeOrderPort;
 import com.cardshop.trade.engine.application.recharge.AcceptAnomalyCheckRepositoryPort;
 import com.cardshop.trade.engine.application.recharge.AcceptAnomalyRecordPort;
@@ -42,6 +50,7 @@ import com.cardshop.trade.engine.application.v1.V1MerchantProfile;
 import com.cardshop.trade.engine.application.v1.V1MerchantProfileCacheObserver;
 import com.cardshop.trade.engine.application.v1.V1MerchantProfileCacheSettings;
 import com.cardshop.trade.engine.application.v1.V1MerchantProfilePort;
+import com.cardshop.trade.engine.application.v1.crypto.V12SigningCredentialStorePort;
 import com.cardshop.trade.engine.application.v1.V1ProductCacheObserver;
 import com.cardshop.trade.engine.application.v1.V1ProductCacheSettings;
 import com.cardshop.trade.engine.application.v1.V1ProductCandidateSelector;
@@ -134,7 +143,8 @@ import reactor.core.publisher.Mono;
  * 自动配置和 Nacos 环境提供，local profile 禁用 Redis 时不会强制创建接单端口。
  */
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties(TradeEngineProperties.class)
+@EnableConfigurationProperties({TradeEngineProperties.class,
+        com.cardshop.trade.engine.infrastructure.notify.bocom.BocomNotifyProperties.class})
 @EnableRabbit
 public class TradeEngineInfrastructureConfiguration {
 
@@ -542,35 +552,42 @@ public class TradeEngineInfrastructureConfiguration {
         return new RedisV1TokenStoreAdapter(redisTemplate, properties);
     }
 
+    /** 同一 MySQL 适配器同时提供最终查询和持久占用；参见详细设计3章、8.2.1。 */
     @Bean
+    @ConditionalOnBean({McOrderMapper.class, RechargeOrderExtMapper.class})
+    @ConditionalOnMissingBean(MybatisRechargeOrderQueryAdapter.class)
+    public MybatisRechargeOrderQueryAdapter mybatisRechargeOrderQueryAdapter(
+            McOrderMapper orderMapper, RechargeOrderExtMapper extMapper) {
+        return new MybatisRechargeOrderQueryAdapter(orderMapper, extMapper);
+    }
+
+    @Bean
+    @org.springframework.context.annotation.Primary
     @ConditionalOnBean(ReactiveStringRedisTemplate.class)
-    @ConditionalOnMissingBean(RechargeOrderQueryPort.class)
+    @ConditionalOnMissingBean(value = RechargeOrderQueryPort.class, ignored = MybatisRechargeOrderQueryAdapter.class)
     public RechargeOrderQueryPort rechargeOrderQueryPort(
             ReactiveStringRedisTemplate redisTemplate,
             RechargeRedisKeyBuilder keyBuilder,
             TradeEngineProperties properties,
-            ObjectProvider<McOrderMapper> orderMapperProvider,
-            ObjectProvider<RechargeOrderExtMapper> extMapperProvider) {
+            ObjectProvider<MybatisRechargeOrderQueryAdapter> mysqlQueryProvider) {
         int timeoutMs = Math.max(100, properties.getRedis().getWaitTimeoutMs() * 5);
         RechargeOrderQueryPort redisQueryPort = new RedisRechargeOrderQueryAdapter(
                 redisTemplate,
                 keyBuilder,
                 java.time.Duration.ofMillis(timeoutMs));
-        McOrderMapper orderMapper = orderMapperProvider.getIfAvailable();
-        RechargeOrderExtMapper extMapper = extMapperProvider.getIfAvailable();
-        if (orderMapper == null || extMapper == null) {
+        MybatisRechargeOrderQueryAdapter mysqlQuery = mysqlQueryProvider.getIfAvailable();
+        if (mysqlQuery == null) {
             return redisQueryPort;
         }
-        return new FallbackRechargeOrderQueryAdapter(
-                redisQueryPort,
-                new MybatisRechargeOrderQueryAdapter(orderMapper, extMapper));
+        // 聚合查询为 Primary，避免可见的 MySQL 双端口 Bean 绕开 Redis 受理期规则。
+        return new FallbackRechargeOrderQueryAdapter(redisQueryPort, mysqlQuery);
     }
 
     @Bean
-    @ConditionalOnBean(RechargeOrderExtMapper.class)
+    @ConditionalOnBean({McOrderMapper.class, RechargeOrderExtMapper.class})
     @ConditionalOnMissingBean(PersistedOrderStatePort.class)
-    public PersistedOrderStatePort persistedOrderStatePort(RechargeOrderExtMapper extMapper) {
-        return new MybatisPersistedOrderStateAdapter(extMapper);
+    public PersistedOrderStatePort persistedOrderStatePort(McOrderMapper orderMapper, RechargeOrderExtMapper extMapper) {
+        return new MybatisPersistedOrderStateAdapter(orderMapper, extMapper);
     }
 
     /**
@@ -635,13 +652,21 @@ public class TradeEngineInfrastructureConfiguration {
     }
 
     @Bean
-    @ConditionalOnBean(RechargeDispatchOutboxMapper.class)
+    @ConditionalOnBean({RechargeDispatchOutboxMapper.class, McOrderMapper.class, RechargeOrderExtMapper.class,
+            com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoWriteOffEventMapper.class,
+            MinisoReceiptMapper.class, MinisoCouponGuardMapper.class, PlatformTransactionManager.class})
     @ConditionalOnMissingBean(RechargeOutboxPort.class)
     public MybatisRechargeDispatchOutboxAdapter rechargeOutboxPort(
             RechargeDispatchOutboxMapper dispatchOutboxMapper,
             ObjectMapper objectMapper,
-            Clock clock) {
-        return new MybatisRechargeDispatchOutboxAdapter(dispatchOutboxMapper, objectMapper, clock);
+            Clock clock, McOrderMapper orders, RechargeOrderExtMapper ext,
+            com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoWriteOffEventMapper events,
+            MinisoReceiptMapper receipts, MinisoCouponGuardMapper guards,
+            ObjectProvider<com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection> protection,
+            ObjectProvider<RechargeFulfillmentOrderPort> fulfillment,
+            PlatformTransactionManager transactionManager) {
+        return new MybatisRechargeDispatchOutboxAdapter(dispatchOutboxMapper, objectMapper, clock,
+                orders, ext, events, receipts, guards, protection::getIfAvailable, fulfillment::getIfAvailable, transactionManager);
     }
 
     @Bean
@@ -654,12 +679,26 @@ public class TradeEngineInfrastructureConfiguration {
     }
 
     @Bean
+    @ConditionalOnBean(MinisoReceiptMapper.class)
+    @ConditionalOnMissingBean(MinisoReceiptStore.class)
+    public MinisoReceiptStore minisoReceiptStore(MinisoReceiptMapper mapper,
+            MinisoCouponGuardMapper guards, Clock clock,
+            ObjectProvider<com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection>
+                    protection) {
+        return new MinisoReceiptStore(mapper, guards, clock, protection::getObject);
+    }
+
+    @Bean
     @ConditionalOnBean({McOrderMapper.class, RechargeOrderExtMapper.class, McOrderSupplierFlowMapper.class})
     @ConditionalOnMissingBean(RechargeFulfillmentOrderPort.class)
     public RechargeFulfillmentOrderPort rechargeFulfillmentOrderPort(
+            ObjectProvider<MinisoReceiptStore> minisoReceipts,
             McOrderMapper orderMapper,
             RechargeOrderExtMapper extMapper,
             McOrderSupplierFlowMapper flowMapper,
+            McDepartRecordMapper departRecords,
+            RechargeDispatchOutboxMapper dispatchEvents,
+            RechargeBalanceDeltaOutboxMapper balanceDeltas,
             ObjectMapper objectMapper,
             Clock clock) {
         /*
@@ -671,7 +710,11 @@ public class TradeEngineInfrastructureConfiguration {
                 extMapper,
                 flowMapper,
                 objectMapper,
-                clock);
+                clock,
+                minisoReceipts::getObject,
+                departRecords,
+                dispatchEvents,
+                balanceDeltas);
     }
 
     @Bean
@@ -705,19 +748,54 @@ public class TradeEngineInfrastructureConfiguration {
     @Bean
     @ConditionalOnMissingBean(MerchantNotifyClientPort.class)
     public MerchantNotifyClientPort merchantNotifyClientPort(
+            ObjectProvider<V12SigningCredentialStorePort> credentialStoreProvider,
+            ObjectProvider<com.cardshop.trade.engine.application.recharge.MerchantNotifyAttemptPort> attemptProvider,
             HttpClient httpClient,
             ObjectMapper objectMapper,
-            TradeEngineProperties properties) {
-        return new HttpMerchantNotifyClientAdapter(
+            TradeEngineProperties properties,
+            com.cardshop.trade.engine.infrastructure.notify.bocom.BocomNotifyProperties bocom,
+            Clock clock) {
+        var direct=new HttpMerchantNotifyClientAdapter(
                 httpClient,
                 objectMapper,
-                Duration.ofMillis(properties.getNotify().getHttpTimeoutMs()));
+                Duration.ofMillis(properties.getNotify().getHttpTimeoutMs()),
+                credentialStoreProvider::getIfAvailable);
+        // 持久化可能后置装配，调用时解析审计端口；缺失会暂缓而非无证据发送。
+        var audit=new com.cardshop.trade.engine.application.recharge.MerchantNotifyAttemptPort() {
+            public boolean begin(com.cardshop.trade.engine.application.recharge.MerchantNotifyRequest r,String id) {
+                return attemptProvider.getObject().begin(r,id);
+            }
+            public void finish(com.cardshop.trade.engine.application.recharge.MerchantNotifyRequest r,String id,
+                    com.cardshop.trade.engine.application.recharge.MerchantNotifyAttemptResult result) {
+                attemptProvider.getObject().finish(r,id,result);
+            }
+        };
+        var bank=new com.cardshop.trade.engine.infrastructure.notify.bocom.BocomMerchantNotifyClientAdapter(bocom,objectMapper,audit,clock);
+        return new com.cardshop.trade.engine.infrastructure.notify.RoutingMerchantNotifyClientAdapter(direct,bank);
+    }
+
+    /** 三类通知共用准备服务，银行注册与发送开关独立；参见详细设计2104实施细化。 */
+    @Bean
+    @ConditionalOnMissingBean(com.cardshop.trade.engine.application.recharge.MerchantNotifyPreparationService.class)
+    public com.cardshop.trade.engine.application.recharge.MerchantNotifyPreparationService merchantNotifyPreparationService(
+            com.cardshop.trade.engine.infrastructure.notify.bocom.BocomNotifyProperties bocom,
+            ObjectProvider<V12SigningCredentialStorePort> credentials,
+            ObjectProvider<MerchantNotifyPayloadSigner> signers, Clock clock, ObjectProvider<McOrderMapper> orders) {
+        var store=credentials.getIfAvailable(V12SigningCredentialStorePort::unavailable);
+        return new com.cardshop.trade.engine.application.recharge.MerchantNotifyPreparationService(
+                new com.cardshop.trade.engine.infrastructure.notify.bocom.ConfiguredMerchantNotifyRouteAdapter(bocom),
+                signers.getIfAvailable(()->new V1MerchantNotifyPayloadSigner(store)),
+                new com.cardshop.trade.engine.application.recharge.V12RedemptionNotifyPayloadSigner(store), clock,
+                order -> order.outOrderSn().startsWith(McOrderMapper.MANUAL_EXTERNAL_PREFIX)
+                        && orders.getObject().hasManualEngineClaim(order.orderId(), order.orgCode(), order.outOrderSn()));
     }
 
     @Bean
     @ConditionalOnProperty(prefix = "trade.engine.supplier", name = "http-enabled", havingValue = "true")
     @ConditionalOnMissingBean(RechargeSupplierGatewayPort.class)
     public RechargeSupplierGatewayPort rechargeSupplierGatewayPort(
+            ObjectProvider<MinisoReceiptMapper> minisoMappers,
+            ObjectProvider<MinisoReceiptStore> minisoStores,
             HttpClient httpClient,
             ObjectMapper objectMapper,
             TradeEngineProperties properties) {
@@ -731,7 +809,45 @@ public class TradeEngineInfrastructureConfiguration {
                     endpoint.getInvalidUrl(),
                     Duration.ofMillis(timeoutMs)));
         });
-        return new HttpRechargeSupplierGatewayAdapter(channels, objectMapper, httpClient);
+        var fallback = new HttpRechargeSupplierGatewayAdapter(channels, objectMapper, httpClient);
+        if (!properties.getSupplier().getMiniso().isEnabled()) return fallback;
+        var mapper = minisoMappers.getIfAvailable();
+        if (mapper == null || minisoStores.getIfAvailable() == null) {
+            throw new IllegalStateException("MINISO enabled without durable snapshot/receipt persistence");
+        }
+        var client = new MinisoHttpClient(properties.getSupplier().getMiniso().settings(), httpClient, objectMapper);
+        var miniso = new MinisoRechargeSupplierGatewayAdapter(client,
+                new com.cardshop.trade.engine.infrastructure.supplier.miniso.MinisoOrderSnapshotReader() {
+                    @Override public java.util.Optional<com.cardshop.trade.engine.infrastructure.supplier.miniso.MinisoOrderSnapshot> find(
+                            String orgCode, String orderId) {
+                        return java.util.Optional.ofNullable(mapper.selectSnapshot(orgCode, orderId));
+                    }
+                    @Override public java.util.Optional<com.cardshop.trade.engine.application.recharge.MinisoFulfillmentReceipt> localReceipt(
+                            String orgCode, String orderId) {
+                        return java.util.Optional.ofNullable(mapper.selectReceipt(orderId))
+                                .filter(receipt -> orgCode.equals(receipt.orgCode()));
+                    }
+                });
+        return new MinisoRoutingSupplierGateway(miniso, fallback);
+    }
+
+    /** 独立资金入口必须具备真实SQL事务；缺依赖时不启用可写Worker，见详细设计独立资金协议。 */
+    @Bean
+    @ConditionalOnBean({PlatformTransactionManager.class,
+            MinisoReceiptMapper.class,
+            RechargeBalanceDeltaOutboxMapper.class,
+            RechargeFulfillmentOrderPort.class, BalanceDeltaFlushOutboxPort.class, BalanceReservationReleasePort.class})
+    @ConditionalOnMissingBean(RechargeOrderFundsPort.class)
+    public RechargeOrderFundsPort rechargeOrderFundsPort(
+            BalanceReservationReleasePort redis, RechargeFulfillmentOrderPort orders,
+            BalanceDeltaFlushOutboxPort deltas,
+            RechargeBalanceDeltaOutboxMapper deltaMapper,
+            MinisoReceiptMapper receipts,
+            ObjectProvider<com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection> protection,
+            PlatformTransactionManager transactionManager) {
+        return new MybatisRechargeOrderFundsAdapter(
+                redis, orders, deltas, deltaMapper, receipts, protection::getIfAvailable, transactionManager,
+                MybatisRechargeOrderFundsAdapter.DEFAULT_TRANSACTION_TIMEOUT_SECONDS);
     }
 
     @Bean
@@ -743,6 +859,7 @@ public class TradeEngineInfrastructureConfiguration {
             DirectRechargeFrequencyPort.class,
             BalanceDeltaFlushOutboxPort.class,
             BalanceReservationReleasePort.class,
+            RechargeOrderFundsPort.class,
             RechargeNotifyTaskPort.class,
             V1MerchantProfilePort.class
     })
@@ -755,15 +872,20 @@ public class TradeEngineInfrastructureConfiguration {
             DirectRechargeFrequencyPort frequencyPort,
             BalanceDeltaFlushOutboxPort balanceDeltaFlushOutboxPort,
             BalanceReservationReleasePort balanceReservationReleasePort,
+            RechargeOrderFundsPort orderFunds,
             RechargeNotifyTaskPort notifyTaskPort,
             ObjectProvider<MerchantNotifyPayloadSigner> payloadSignerProvider,
+            ObjectProvider<V12SigningCredentialStorePort> credentialStoreProvider,
             ObjectProvider<RechargeDispatchTimerPort> dispatchTimerPortProvider,
+            ObjectProvider<com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection>
+                    minisoProtection,
+            ObjectProvider<com.cardshop.trade.engine.application.recharge.MerchantNotifyPreparationService> notifyPreparation,
             V1MerchantProfilePort merchantProfilePort,
             Clock clock,
             TradeEngineProperties properties) {
         var fulfillment = properties.getFulfillment();
         MerchantNotifyPayloadSigner payloadSigner = payloadSignerProvider.getIfAvailable(
-                () -> new V1MerchantNotifyPayloadSigner(merchantProfilePort));
+                () -> new V1MerchantNotifyPayloadSigner(credentialStoreProvider.getIfAvailable(V12SigningCredentialStorePort::unavailable)));
         return new RechargeOutboxWorkerService(
                 outboxPort,
                 orderPort,
@@ -776,7 +898,8 @@ public class TradeEngineInfrastructureConfiguration {
                 payloadSigner,
                 RechargeFulfillmentConfigurationSupport.deferredRechargeDispatchTimerPort(dispatchTimerPortProvider),
                 clock,
-                RechargeFulfillmentConfigurationSupport.workerSettings(fulfillment));
+                RechargeFulfillmentConfigurationSupport.workerSettings(fulfillment),
+                minisoProtection::getIfAvailable,notifyPreparation.getIfAvailable(),orderFunds);
     }
 
     /**

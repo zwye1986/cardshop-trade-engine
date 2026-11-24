@@ -11,6 +11,10 @@ spring:
 trade:
   engine:
     environment: prod
+    xxl-job:
+      executor:
+        # XXL2.4.1约定小于3时禁用执行器日志清理；生产长期留存，测试默认30天不变。
+        log-retention-days: -1
     redis:
       write-enabled: false
     fault-injection:

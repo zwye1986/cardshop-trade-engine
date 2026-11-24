@@ -7,8 +7,10 @@ import com.cardshop.trade.engine.api.v1.protocol.V1ProtocolFailureReason;
 import com.cardshop.trade.engine.api.v1.protocol.V1ProtocolPrecheckResult;
 import com.cardshop.trade.engine.api.v1.protocol.V1ProtocolPrecheckService;
 import com.cardshop.trade.engine.application.v1.InvalidRechargeOrderUseCase;
+import com.cardshop.trade.engine.application.v1.InvalidRechargeOrderContext;
+import com.cardshop.trade.engine.application.recharge.RechargeOrderInvalidationService;
+import com.cardshop.trade.engine.application.recharge.RechargeOrderInvalidationState;
 import com.cardshop.trade.engine.application.v1.InvalidRechargeOrderOutboxCommand;
-import com.cardshop.trade.engine.application.v1.InvalidRechargeOrderOutboxPort;
 import com.cardshop.trade.engine.application.v1.RechargeOrderQueryPort;
 import com.cardshop.trade.engine.application.v1.RechargeOrderSnapshot;
 import com.cardshop.trade.engine.application.v1.V1CardApiResult;
@@ -16,8 +18,7 @@ import com.cardshop.trade.engine.application.v1.V1CardApiResultStatus;
 import com.cardshop.trade.engine.application.v1.V1MerchantCommand;
 import com.cardshop.trade.engine.application.v1.V1MerchantProfile;
 import com.cardshop.trade.engine.application.v1.V1MerchantProfilePort;
-import com.cardshop.trade.engine.domain.order.LegacyOrderStatusCode;
-import com.cardshop.trade.engine.domain.order.PersistStatus;
+import com.cardshop.trade.engine.application.logging.LogStormGuard;
 import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,89 +27,118 @@ import org.springframework.util.StringUtils;
 /**
  * V1 作废订单用例。
  *
- * <p>对应 {@code docs/交行直充业务系统详细设计.md}「9.2 作废设计」。D4 只完成入口闭环和
- * 未落库保护：订单仍处于 Redis pending/MQ/Consumer 窗口时返回处理中，不直接调用供应商或修改旧库。
- * 真正的 DB_PERSISTED 作废 outbox 会在 D10 作废任务中接入。
+ * <p>对应 {@code docs/交行直充业务系统详细设计.md}「9.3 作废设计」「9.6 交行对外券状态修订」。
+ * 验签后受理并立即推进指定轮次，供应商确认成功直接200、失败503，不返回202。
+ * 发券成功后的作废保留订单12，接口不直接调用供应商，HTTP等待与执行生命周期分离。
  */
 public class V1InvalidRechargeOrderUseCaseService implements InvalidRechargeOrderUseCase {
 
     private static final Logger log = LoggerFactory.getLogger(V1InvalidRechargeOrderUseCaseService.class);
-    private static final String ORDER_STATUS_DESC_PROCESSING = "处理中";
+    private static final LogStormGuard QUERY_FAILURE_LOG_GUARD = LogStormGuard.defaultGuard();
 
     private final V1ProtocolPrecheckService precheckService;
     private final V1MerchantProfilePort merchantProfilePort;
     private final RechargeOrderQueryPort orderQueryPort;
-    private final InvalidRechargeOrderOutboxPort invalidOrderOutboxPort;
-
-    public V1InvalidRechargeOrderUseCaseService(
-            V1ProtocolPrecheckService precheckService,
-            V1MerchantProfilePort merchantProfilePort,
-            RechargeOrderQueryPort orderQueryPort) {
-        this(precheckService, merchantProfilePort, orderQueryPort, InvalidRechargeOrderOutboxPort.noop());
-    }
+    private final RechargeOrderInvalidationService invalidationService;
 
     public V1InvalidRechargeOrderUseCaseService(
             V1ProtocolPrecheckService precheckService,
             V1MerchantProfilePort merchantProfilePort,
             RechargeOrderQueryPort orderQueryPort,
-            InvalidRechargeOrderOutboxPort invalidOrderOutboxPort) {
+            RechargeOrderInvalidationService invalidationService) {
         this.precheckService = precheckService;
         this.merchantProfilePort = merchantProfilePort;
         this.orderQueryPort = orderQueryPort;
-        this.invalidOrderOutboxPort = invalidOrderOutboxPort;
+        this.invalidationService = invalidationService;
     }
 
     @Override
-    public V1CardApiResult invalidRechargeOrder(V1MerchantCommand command) {
+    public V1CardApiResult invalidRechargeOrder(V1MerchantCommand command, InvalidRechargeOrderContext context) {
+        if (!context.preparing()) return context.response();
         Optional<V1MerchantProfile> maybeMerchant = merchantProfilePort.findByAppIdAndOrgCode(command.appId(), command.orgCode());
-        if (maybeMerchant.isEmpty() || !StringUtils.hasText(maybeMerchant.get().aesKey())) {
+        if (maybeMerchant.isEmpty()) {
             log.warn("V1作废商户资料缺失 appId={}, orgCode={}", command.appId(), command.orgCode());
-            return V1CardApiResultStatus.AUTH_FAILED.result();
+            return context.finish(V1CardApiResultStatus.AUTH_FAILED.result());
         }
 
         V1MerchantProfile merchant = maybeMerchant.get();
         V1ProtocolPrecheckResult<V1RechargeOrderInvalidRequest> precheck = precheckService.precheckInvalid(
                 command.rawBody(),
-                new V1MerchantSecurityProfile(merchant.appId(), merchant.orgCode(), merchant.aesKey()));
+                new V1MerchantSecurityProfile(merchant.appId(), merchant.orgCode(), merchant.aesKey(), command.signingCredential()));
         if (!precheck.valid()) {
-            return protocolFailure(precheck.reason());
+            return context.finish(protocolFailure(precheck.reason()));
         }
         V1RechargeOrderInvalidRequest request = precheck.payload();
         if (!validRequest(request)) {
-            return V1CardApiResultStatus.PARAM_ERROR.result();
+            return context.finish(V1CardApiResultStatus.PARAM_ERROR.result());
         }
 
-        return orderQueryPort.findByOrgCodeAndOutOrderSn(merchant.orgCode(), request.outOrderSn())
-                .map(snapshot -> toInvalidResult(merchant, request, snapshot))
-                .orElseGet(V1CardApiResultStatus.ORDER_NOT_FOUND::result);
+        Optional<RechargeOrderSnapshot> snapshot;
+        try {
+            snapshot = orderQueryPort.findByOrgCodeAndOutOrderSn(merchant.orgCode(), request.outOrderSn());
+        } catch (RuntimeException ex) {
+            // 只处理受理前查询错误，不改变后续平台号/资金/券的作废裁决；参见详细设计3章、9.3。
+            if (QUERY_FAILURE_LOG_GUARD.shouldLog("v1-invalid.persistence-failure").shouldLog()) {
+                log.error("V1作废持久事实读取失败，未进入作废受理，需人工核查 orgCode={}, outOrderSn={}",
+                        merchant.orgCode(), request.outOrderSn(), ex);
+            }
+            return context.finish(V1CardApiResultStatus.SYSTEM_BUSY.result("系统繁忙，请稍后重试或联系人工核查"));
+        }
+        return snapshot
+                .map(order -> toInvalidResult(merchant, request, order, context))
+                .orElseGet(() -> context.finish(V1CardApiResultStatus.ORDER_NOT_FOUND.result()));
     }
 
     private V1CardApiResult toInvalidResult(
             V1MerchantProfile merchant,
             V1RechargeOrderInvalidRequest request,
-            RechargeOrderSnapshot snapshot) {
-        if (!PersistStatus.DB_PERSISTED.name().equals(defaultText(snapshot.persistStatus(), ""))) {
-            return processing(snapshot);
-        }
-        /*
-         * docs/交行直充业务系统详细设计.md「9.2 作废设计」要求 DB_PERSISTED 订单只生成
-         * INVALID_ORDER outbox，由 Worker 异步调用供应商作废。接口线程仍返回处理中，避免超时后调用方
-         * 重复请求导致供应商重复作废。
-         */
-        invalidOrderOutboxPort.enqueueInvalidOrder(new InvalidRechargeOrderOutboxCommand(
+            RechargeOrderSnapshot snapshot,
+            InvalidRechargeOrderContext context) {
+        if (!context.beginAdmission(merchant.orgCode(), request.outOrderSn(), failed())) return context.response();
+        var state = invalidationService.invalidate(new InvalidRechargeOrderOutboxCommand(
                 merchant.orgCode(),
                 snapshot.orderId(),
-                snapshot.outOrderSn(),
-                defaultText(request.reason(), "")));
-        return processing(snapshot);
+                request.outOrderSn(),
+                defaultText(request.reason(), ""), System.currentTimeMillis()
+                        + java.time.Duration.ofNanos(context.remainingNanos()).toMillis()), prepared -> {
+                    context.bind(prepared);
+                    if (prepared.status() == RechargeOrderInvalidationState.Status.PENDING) {
+                        context.prepared(toResult(prepared));
+                    } else context.finish(toResult(prepared));
+                }, result -> {
+                    var response = toResult(result);
+                    return context.finish(response).code().equals(response.code());
+                });
+        var result = toResult(state);
+        if (state.status() == RechargeOrderInvalidationState.Status.PENDING) {
+            context.prepared(result);
+            return context.response();
+        }
+        return context.finish(result);
     }
 
-    private static V1CardApiResult processing(RechargeOrderSnapshot snapshot) {
-        return V1CardApiResultStatus.SUCCESS.result(new V1RechargeOrderResponse(
-                snapshot.orderId(),
-                snapshot.outOrderSn(),
-                Integer.toString(LegacyOrderStatusCode.ACCEPTED.code()),
-                ORDER_STATUS_DESC_PROCESSING));
+    @Override
+    public Optional<V1CardApiResult> observeInvalidRechargeOrder(InvalidRechargeOrderContext context) {
+        var view = context.view();
+        if (view.phase() != InvalidRechargeOrderContext.Phase.ADMITTING
+                && view.phase() != InvalidRechargeOrderContext.Phase.OBSERVING) return Optional.empty();
+        var operation = context.operation();
+        if (operation == null) return Optional.empty();
+        return invalidationService.observe(view.orgCode(), view.outOrderSn(), operation)
+                .filter(state -> state.status() != RechargeOrderInvalidationState.Status.PENDING)
+                .map(state -> context.finish(toResult(state)));
+    }
+
+    private static V1CardApiResult toResult(RechargeOrderInvalidationState state) {
+        return switch (state.status()) {
+            case COMPLETED -> V1QueryRechargeOrderUseCaseService.snapshotResult(state.order());
+            case PENDING, MANUAL_REQUIRED, FAILED -> failed();
+            case NOT_ACCEPTED -> V1CardApiResultStatus.BUSINESS_FAILED.result(state.reason());
+        };
+    }
+
+    private static V1CardApiResult failed() {
+        return V1CardApiResultStatus.BUSINESS_FAILED.result("作废失败");
     }
 
     private static boolean validRequest(V1RechargeOrderInvalidRequest request) {

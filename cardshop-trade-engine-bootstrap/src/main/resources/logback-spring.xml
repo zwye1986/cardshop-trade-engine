@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-    日志轮转配置：按天 + 单文件 200MB 双重触发轮转，归档保留 90 天。
+    日志轮转配置：按天 + 单文件 200MB 双重触发轮转，生产永久保留，其他环境保留 90 天。
     设计要点：
       - 活动文件与归档均落在 ${LOG_PATH}，该属性由 application.yml 的
         logging.file.path: ${LOG_DIR:./logs} 经 Spring 注入为系统属性 LOG_PATH。
@@ -8,14 +8,17 @@
         日志目录与部署脚本约定的 LOG_DIR 统一。
       - SizeAndTimeBasedRollingPolicy 仅支持 maxFileSize/maxHistory/totalSizeCap/
         cleanHistoryOnStart；logback 无「归档文件个数上限」属性。本配置按需求
-        不设 totalSizeCap，仅用 maxHistory=90（天）控制保留窗口；高流量日
-        当天可能产生多个 200MB 归档（序号 %i 递增），盘量由 90 天窗口收敛。
+        不设 totalSizeCap；prod 的 maxHistory=0 禁止清理，其他环境仍为90天。
+        生产磁盘增长和长期归档由部署运维管理，不靠删除历史日志收敛。
       - local/dev 同时输出到控制台与文件，便于本地/联调观察；test/prod 仅写
-        文件，避免 stdout 重复落盘。start.sh 默认仅为非 prod profile 保留
-        .out 兜底文件；prod 如需临时诊断 JVM 早期输出，可显式开启
-        STDOUT_LOG_ENABLED=true。
+        文件，避免 stdout 重复落盘。start.sh 的生产 .out 仅追加JVM原生输出，
+        不执行截断轮转或90天清理。参见详细设计「生产环境隔离、日志与域名合同」。
 -->
 <configuration>
+    <!-- SDK的INFO/ERROR可能打印银行原文及签名；只由项目适配器输出脱敏、采样异常栈。参见详细设计2104实施细化。 -->
+    <logger name="com.bocom.api" level="OFF"/>
+    <logger name="org.apache.http.wire" level="OFF"/>
+    <logger name="org.apache.http.headers" level="OFF"/>
     <!-- 复用 Spring Boot 默认控制台/文件 appender 约定与 conversionRule -->
     <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
 
@@ -25,8 +28,15 @@
     <property name="LOG_FILE_NAME" value="cardshop-trade-engine"/>
     <!-- 单文件大小上限：200MB -->
     <property name="MAX_FILE_SIZE" value="200MB"/>
-    <!-- 归档保留天数：90 天 -->
-    <property name="MAX_HISTORY" value="90"/>
+    <springProfile name="prod">
+        <!-- Logback约定0为无限历史，不注册归档清理器。 -->
+        <property name="MAX_HISTORY" value="0"/>
+        <property name="CLEAN_HISTORY_ON_START" value="false"/>
+    </springProfile>
+    <springProfile name="!prod">
+        <property name="MAX_HISTORY" value="90"/>
+        <property name="CLEAN_HISTORY_ON_START" value="true"/>
+    </springProfile>
 
     <!-- 控制台输出（UTF-8），仅 local/dev 使用 -->
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
@@ -36,7 +46,7 @@
         </encoder>
     </appender>
 
-    <!-- 滚动文件输出：按天 + 200MB 双触发轮转，保留 90 天 -->
+    <!-- 滚动文件输出：按天 + 200MB 双触发轮转，保留规则按profile区分 -->
     <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
         <file>${LOG_PATH}/${LOG_FILE_NAME}.log</file>
         <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
@@ -44,11 +54,10 @@
             <fileNamePattern>${LOG_PATH}/${LOG_FILE_NAME}.%d{yyyy-MM-dd}.%i.log</fileNamePattern>
             <!-- 单文件达到 200MB 立即滚动，不等到跨天 -->
             <maxFileSize>${MAX_FILE_SIZE}</maxFileSize>
-            <!-- 归档保留 90 天，超过则异步删除最老归档 -->
+            <!-- prod永久保留，其他环境保持90天。 -->
             <maxHistory>${MAX_HISTORY}</maxHistory>
-            <!-- 应用启动时即清理超期归档，避免停机期间残留堆积 -->
-            <cleanHistoryOnStart>true</cleanHistoryOnStart>
-            <!-- 按需求不设 totalSizeCap：仅以天数窗口控制归档总量 -->
+            <cleanHistoryOnStart>${CLEAN_HISTORY_ON_START}</cleanHistoryOnStart>
+            <!-- 不设置totalSizeCap，避免生产归档达到总量后被删除。 -->
         </rollingPolicy>
         <encoder>
             <pattern>${FILE_LOG_PATTERN}</pattern>
@@ -57,7 +66,7 @@
     </appender>
 
     <!-- 默认 root：仅写文件。保证任意 profile（含未预期的）都不会静默丢日志，
-         且 test/prod 不会向 stdout 重复输出；prod stdout 文件由启动脚本默认禁用。 -->
+         且 test/prod 不会向 stdout 重复输出业务日志；JVM原生输出由启动脚本保留。 -->
     <root level="INFO">
         <appender-ref ref="FILE"/>
     </root>

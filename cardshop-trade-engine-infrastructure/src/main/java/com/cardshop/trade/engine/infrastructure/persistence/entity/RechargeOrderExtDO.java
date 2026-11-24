@@ -10,10 +10,19 @@ import java.time.LocalDateTime;
  * 新链路订单扩展表 `recharge_order_ext`。
  *
  * <p>字段对应 {@code docs/交行直充业务系统高可用方案设计.md} 的「6.6 新增表」。
- * 该表只保存 Redis/MQ/MySQL 一致性状态，订单最终业务事实仍以 `mc_order` 为准。
+ * 该表保存Redis/MQ/MySQL一致性、履约状态及独立券事实；充值订单状态以mc_order为准，
+ * 核销/作废状态和事实时间独立保存，参见详细设计9.6，不能把作废混为订单失败。
  */
 @TableName("recharge_order_ext")
 public class RechargeOrderExtDO {
+
+    /** 供应商批次号快照；DDL COMMENT同名。参见详细设计名创实施约束。 */
+    @TableField("supplier_batch_id")
+    private String supplierBatchId;
+
+    public String getSupplierBatchId() { return supplierBatchId; }
+    public void setSupplierBatchId(String value) { supplierBatchId = value; }
+
 
     /**
      * 表主键。
@@ -111,11 +120,48 @@ public class RechargeOrderExtDO {
     @TableField("balance_reserved")
     private Boolean balanceReserved;
 
+    /** 余额释放授权时间；参见 {@code docs/交行直充业务系统详细设计.md}「9.8」，DDL COMMENT同名。 */
+    @TableField("balance_release_authorized_at")
+    private LocalDateTime balanceReleaseAuthorizedAt;
+
+    /** 余额释放授权事件编号；首次履约事件不可被重试覆盖，参见详细设计9.8，DDL COMMENT同名。 */
+    @TableField("balance_release_event_id")
+    private String balanceReleaseEventId;
+
+    /** 余额释放授权金额，单位分；参见详细设计9.8，DDL COMMENT同名。 */
+    @TableField("balance_release_amount")
+    private Long balanceReleaseAmount;
+
+    /** 无需余额释放裁决时间；参见详细设计9.8，DDL COMMENT同名。 */
+    @TableField("balance_no_release_decided_at")
+    private LocalDateTime balanceNoReleaseDecidedAt;
+
+    /** 无需余额释放裁决事件编号；首次来源不可覆盖，参见详细设计9.8，DDL COMMENT同名。 */
+    @TableField("balance_no_release_event_id")
+    private String balanceNoReleaseEventId;
+
     /**
      * 业务履约状态。
      */
     @TableField("dispatch_status")
     private String dispatchStatus;
+
+    /** 交行券状态；参见详细设计9.6，DDL COMMENT同名。 */
+    @TableField("voucher_use_state")
+    private String voucherUseState;
+    /** 核销时间；参见详细设计9.6，DDL COMMENT同名。 */
+    @TableField("voucher_use_time")
+    private LocalDateTime voucherUseTime;
+    /** 作废完成时间；参见详细设计9.6，DDL COMMENT同名。 */
+    @TableField("voucher_invalid_time")
+    private LocalDateTime voucherInvalidTime;
+
+    public String getVoucherUseState() { return voucherUseState; }
+    public void setVoucherUseState(String value) { voucherUseState = value; }
+    public LocalDateTime getVoucherUseTime() { return voucherUseTime; }
+    public void setVoucherUseTime(LocalDateTime value) { voucherUseTime = value; }
+    public LocalDateTime getVoucherInvalidTime() { return voucherInvalidTime; }
+    public void setVoucherInvalidTime(LocalDateTime value) { voucherInvalidTime = value; }
 
     /**
      * 落库消息发布次数。
@@ -273,6 +319,46 @@ public class RechargeOrderExtDO {
 
     public void setBalanceReserved(Boolean balanceReserved) {
         this.balanceReserved = balanceReserved;
+    }
+
+    public LocalDateTime getBalanceReleaseAuthorizedAt() {
+        return balanceReleaseAuthorizedAt;
+    }
+
+    public void setBalanceReleaseAuthorizedAt(LocalDateTime balanceReleaseAuthorizedAt) {
+        this.balanceReleaseAuthorizedAt = balanceReleaseAuthorizedAt;
+    }
+
+    public String getBalanceReleaseEventId() {
+        return balanceReleaseEventId;
+    }
+
+    public void setBalanceReleaseEventId(String balanceReleaseEventId) {
+        this.balanceReleaseEventId = balanceReleaseEventId;
+    }
+
+    public Long getBalanceReleaseAmount() {
+        return balanceReleaseAmount;
+    }
+
+    public void setBalanceReleaseAmount(Long balanceReleaseAmount) {
+        this.balanceReleaseAmount = balanceReleaseAmount;
+    }
+
+    public LocalDateTime getBalanceNoReleaseDecidedAt() {
+        return balanceNoReleaseDecidedAt;
+    }
+
+    public void setBalanceNoReleaseDecidedAt(LocalDateTime value) {
+        balanceNoReleaseDecidedAt = value;
+    }
+
+    public String getBalanceNoReleaseEventId() {
+        return balanceNoReleaseEventId;
+    }
+
+    public void setBalanceNoReleaseEventId(String value) {
+        balanceNoReleaseEventId = value;
     }
 
     public String getDispatchStatus() {

@@ -1,5 +1,7 @@
 package com.cardshop.trade.engine.bootstrap.config;
 
+import com.cardshop.trade.engine.application.v1.crypto.V12SigningCredentialStorePort;
+
 import com.cardshop.trade.engine.api.v1.protocol.V1ProtocolPrecheckService;
 import com.cardshop.trade.engine.api.v1.usecase.V1CreateRechargeOrderUseCaseService;
 import com.cardshop.trade.engine.api.v1.usecase.V1InvalidRechargeOrderUseCaseService;
@@ -14,6 +16,7 @@ import com.cardshop.trade.engine.application.v1.InvalidRechargeOrderUseCase;
 import com.cardshop.trade.engine.application.v1.IssueV1TokenUseCase;
 import com.cardshop.trade.engine.application.v1.QueryRechargeOrderUseCase;
 import com.cardshop.trade.engine.application.v1.RechargeOrderQueryPort;
+import com.cardshop.trade.engine.application.v1.RechargeOrderExistencePort;
 import com.cardshop.trade.engine.application.v1.RechargeOrderIdGenerator;
 import com.cardshop.trade.engine.application.v1.V1MerchantConfigPreheatPort;
 import com.cardshop.trade.engine.application.v1.V1MerchantProfilePort;
@@ -54,6 +57,7 @@ class V1CardApiConfigurationTest {
     @Test
     void registersSingleRealBeanWhenDependenciesPresent() {
         contextRunner
+                .withBean(RechargeOrderExistencePort.class, () -> (orgCode, outOrderSn) -> false)
                 .withBean(AcceptRechargeOrderPort.class, () -> interfaceProxy(AcceptRechargeOrderPort.class))
                 .withBean(RechargeAcceptReliabilityPort.class, () -> interfaceProxy(RechargeAcceptReliabilityPort.class))
                 .withBean(PersistRechargeOrderMessagePublisher.class, () -> interfaceProxy(PersistRechargeOrderMessagePublisher.class))
@@ -68,6 +72,24 @@ class V1CardApiConfigurationTest {
                     assertThat(context).doesNotHaveBean("unavailableCreateRechargeOrderUseCase");
                     assertThat(context.getBean(CreateRechargeOrderUseCase.class))
                             .isInstanceOf(V1CreateRechargeOrderUseCaseService.class);
+                });
+    }
+
+    @Test
+    void redisOnlyQueryCapabilityCannotEnableCreateWithoutTrustedPersistence() {
+        contextRunner
+                .withBean(AcceptRechargeOrderPort.class, () -> interfaceProxy(AcceptRechargeOrderPort.class))
+                .withBean(RechargeAcceptReliabilityPort.class, () -> interfaceProxy(RechargeAcceptReliabilityPort.class))
+                .withBean(PersistRechargeOrderMessagePublisher.class, () -> interfaceProxy(PersistRechargeOrderMessagePublisher.class))
+                .withBean(V1MerchantProfilePort.class, () -> interfaceProxy(V1MerchantProfilePort.class))
+                .withBean(V1ProductCandidateSelector.class, () -> interfaceProxy(V1ProductCandidateSelector.class))
+                .withBean(RechargeOrderQueryPort.class, () -> (orgCode, outOrderSn) -> Optional.empty())
+                .run(context -> {
+                    var useCase = context.getBean(CreateRechargeOrderUseCase.class);
+                    assertThat(useCase).isNotInstanceOf(V1CreateRechargeOrderUseCaseService.class);
+                    var response = useCase.createRechargeOrder(null).toCompletableFuture().join();
+                    assertThat(response.code()).isEqualTo("505");
+                    assertThat(response.msg()).isEqualTo("新交易引擎直充受理暂未启用");
                 });
     }
 
@@ -92,6 +114,7 @@ class V1CardApiConfigurationTest {
         contextRunner
                 .withBean(V1MerchantProfilePort.class, () -> interfaceProxy(V1MerchantProfilePort.class))
                 .withBean(V1TokenStorePort.class, () -> interfaceProxy(V1TokenStorePort.class))
+                .withBean(V12SigningCredentialStorePort.class, () -> interfaceProxy(V12SigningCredentialStorePort.class))
                 .run(context -> {
                     assertThat(context.getBeansOfType(IssueV1TokenUseCase.class))
                             .as("商户资料和 token store 就绪时应注册真实 token 生成用例")
@@ -121,7 +144,7 @@ class V1CardApiConfigurationTest {
         contextRunner
                 .withBean(V1MerchantProfilePort.class, () -> interfaceProxy(V1MerchantProfilePort.class))
                 .withBean(RechargeOrderQueryPort.class, () -> interfaceProxy(RechargeOrderQueryPort.class))
-                .withBean(InvalidRechargeOrderOutboxPort.class, InvalidRechargeOrderOutboxPort::noop)
+                .withBean(InvalidRechargeOrderOutboxPort.class, () -> interfaceProxy(InvalidRechargeOrderOutboxPort.class))
                 .run(context -> {
                     assertThat(context).hasBean("v1QueryRechargeOrderUseCase");
                     assertThat(context).hasBean("v1InvalidRechargeOrderUseCase");
@@ -129,6 +152,8 @@ class V1CardApiConfigurationTest {
                     assertThat(context).doesNotHaveBean("unavailableInvalidRechargeOrderUseCase");
                     assertThat(context).hasSingleBean(QueryRechargeOrderUseCase.class);
                     assertThat(context).hasSingleBean(InvalidRechargeOrderUseCase.class);
+                    assertThat(context.getBean(InvalidRechargeOrderUseCase.class))
+                            .isNotInstanceOf(V1InvalidRechargeOrderUseCaseService.class);
                 });
     }
 
@@ -145,6 +170,27 @@ class V1CardApiConfigurationTest {
                     assertThat(context.getBean(InvalidRechargeOrderUseCase.class))
                             .isNotInstanceOf(V1InvalidRechargeOrderUseCaseService.class);
                 });
+    }
+
+    @Test
+    void invalidationStaysUnavailableWhenEitherWorkerOrProtectionIsMissing() {
+        for (boolean provideWorker : List.of(false, true)) {
+            var runner = contextRunner
+                    .withBean(V1MerchantProfilePort.class, () -> interfaceProxy(V1MerchantProfilePort.class))
+                    .withBean(RechargeOrderQueryPort.class, () -> interfaceProxy(RechargeOrderQueryPort.class))
+                    .withBean(InvalidRechargeOrderOutboxPort.class, () -> interfaceProxy(InvalidRechargeOrderOutboxPort.class));
+            runner = provideWorker
+                    ? runner.withBean(com.cardshop.trade.engine.application.recharge.RechargeOutboxWorkerService.class,
+                            () -> org.mockito.Mockito.mock(com.cardshop.trade.engine.application.recharge.RechargeOutboxWorkerService.class))
+                    : runner.withBean(com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection.class,
+                            () -> interfaceProxy(com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection.class));
+            runner.run(context -> {
+                assertThat(context).hasSingleBean(InvalidRechargeOrderUseCase.class);
+                var result = context.getBean(InvalidRechargeOrderUseCase.class).invalidRechargeOrder(null,
+                        new com.cardshop.trade.engine.application.v1.InvalidRechargeOrderContext(java.time.Duration.ofSeconds(5)));
+                assertThat(result.msg()).contains("暂未启用");
+            });
+        }
     }
 
     @Test
@@ -306,6 +352,11 @@ class V1CardApiConfigurationTest {
 
     @org.springframework.boot.test.context.TestConfiguration
     static class LateV1DependencyBeans {
+        @Bean
+        V12SigningCredentialStorePort signingCredentialStore() {
+            return interfaceProxy(V12SigningCredentialStorePort.class);
+        }
+
 
         @Bean
         V1MerchantProfilePort v1MerchantProfilePort() {
@@ -343,8 +394,23 @@ class V1CardApiConfigurationTest {
         }
 
         @Bean
+        RechargeOrderExistencePort rechargeOrderExistencePort() {
+            return (orgCode, outOrderSn) -> false;
+        }
+
+        @Bean
         InvalidRechargeOrderOutboxPort invalidRechargeOrderOutboxPort() {
-            return InvalidRechargeOrderOutboxPort.noop();
+            return interfaceProxy(InvalidRechargeOrderOutboxPort.class);
+        }
+
+        @Bean
+        com.cardshop.trade.engine.application.recharge.RechargeOutboxWorkerService invalidationWorker() {
+            return org.mockito.Mockito.mock(com.cardshop.trade.engine.application.recharge.RechargeOutboxWorkerService.class);
+        }
+
+        @Bean
+        com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection invalidationProtection() {
+            return interfaceProxy(com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection.class);
         }
     }
 }

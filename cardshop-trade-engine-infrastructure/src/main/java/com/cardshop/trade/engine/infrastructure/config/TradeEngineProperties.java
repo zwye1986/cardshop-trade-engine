@@ -892,13 +892,22 @@ public class TradeEngineProperties {
      */
     public static class V1 {
 
+        /** 完整作废body起算的响应等待上限毫秒数，含认证及排队；五分钟，参见详细设计9.3.4。 */
+        private int invalidationWaitTimeoutMs = 300000;
+
+        public int getInvalidationWaitTimeoutMs() { return invalidationWaitTimeoutMs; }
+        public void setInvalidationWaitTimeoutMs(int value) {
+            if (value <= 0) throw new IllegalArgumentException("invalidation-wait-timeout-ms must be positive");
+            invalidationWaitTimeoutMs = value;
+        }
+
         /**
          * 是否启用请求 SM4 解密。
          */
         private boolean requestSm4Enabled = true;
 
         /**
-         * JMeter 压测签名结果旁路口令。空字符串表示旁路关闭。
+         * 历史JMeter配置，仅保留配置绑定兼容性；V1.2不读取该值，不能旁路验签。
          * 敏感配置，禁止写入日志。参见详细设计「3. API/V1 接入层」。
          */
         private String loadTestToken = "";
@@ -921,12 +930,18 @@ public class TradeEngineProperties {
         /**
          * 请求验签算法。
          */
-        private String signAlg = "SM3";
+        private String signAlg = "HMAC-SM3";
 
         /**
          * V1 Token JWT 密钥。该值为敏感配置，禁止写入日志。
          */
         private String jwtSecret = "";
+
+        /** 独立32字节存储主密钥的Base64URL编码；禁止复用JWT/商户密钥。参见详细设计3.1。 */
+        private String signingKeyEncryptionKey = "";
+        public String getSigningKeyEncryptionKey() { return signingKeyEncryptionKey; }
+        public void setSigningKeyEncryptionKey(String value) { signingKeyEncryptionKey = value; }
+
 
         /**
          * Token Redis Key 前缀。
@@ -1230,14 +1245,14 @@ public class TradeEngineProperties {
             private String sm4KeySource = "MERCHANT_SECRET";
 
             /**
-             * SM3 验签密钥来源，默认使用商户密钥派生。
+             * 历史配置已废弃；V1.2始终使用getToken独立签发的signKey，不读取此字段。
              */
-            private String signKeySource = "MERCHANT_SECRET";
+            private String signKeySource = "ISSUED_RANDOM_KEY";
 
             /**
-             * 是否启用上一版本密钥兼容，用于密钥轮换灰度。
+             * 历史配置已废弃；V1.2不接受旧签名，请求只认当前token，回调只认订单绑定。
              */
-            private boolean keyRotationPreviousEnabled = true;
+            private boolean keyRotationPreviousEnabled = false;
 
             public String getSm4KeySource() {
                 return sm4KeySource;
@@ -1685,6 +1700,43 @@ public class TradeEngineProperties {
      * 供应商 Gateway 配置。
      */
     public static class Supplier {
+        /** 名创专属协议默认关闭；参见详细设计名创MINISO实施约束。 */
+        private final Miniso miniso = new Miniso();
+        public Miniso getMiniso() { return miniso; }
+
+        public static class Miniso {
+            private boolean enabled;
+            private String baseUrl = "";
+            private String tenant = "MINISO";
+            private String tripartite = "";
+            private String version = "tripartite1.0";
+            private String key = "";
+            /** MINISO单次请求超时毫秒数，发券/查询/作废共用；参见详细设计9.3.4。 */
+            private int timeoutMs = 30000;
+            public boolean isEnabled() { return enabled; }
+            public void setEnabled(boolean value) { enabled = value; }
+            public String getBaseUrl() { return baseUrl; }
+            public void setBaseUrl(String value) { baseUrl = value; }
+            public String getTenant() { return tenant; }
+            public void setTenant(String value) { tenant = value; }
+            public String getTripartite() { return tripartite; }
+            public void setTripartite(String value) { tripartite = value; }
+            public String getVersion() { return version; }
+            public void setVersion(String value) { version = value; }
+            public String getKey() { return key; }
+            public void setKey(String value) { key = value; }
+            public int getTimeoutMs() { return timeoutMs; }
+            public void setTimeoutMs(int value) { timeoutMs = value; }
+            public com.cardshop.trade.engine.infrastructure.supplier.miniso.MinisoSettings settings() {
+                java.net.URI uri;
+                try { uri = java.net.URI.create(baseUrl == null ? "" : baseUrl); }
+                catch (IllegalArgumentException ex) { throw new IllegalArgumentException("Invalid MINISO base URL"); }
+                return new com.cardshop.trade.engine.infrastructure.supplier.miniso.MinisoSettings(
+                        uri, tenant, tripartite, version, key, java.time.Duration.ofMillis(timeoutMs));
+            }
+            @Override public String toString() { return "Miniso[enabled=" + enabled + ",credentials=redacted]"; }
+        }
+
 
         private boolean httpEnabled = false;
         private int defaultTimeoutMs = 3000;

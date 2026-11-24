@@ -25,6 +25,7 @@ import com.cardshop.trade.engine.infrastructure.redis.RedisPersistOrderSnapshotA
 import com.cardshop.trade.engine.infrastructure.redis.RedisV1MerchantConfigPreheatAdapter;
 import java.time.Clock;
 import java.time.Duration;
+import org.apache.ibatis.session.SqlSessionFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -113,6 +114,18 @@ public class TradeEngineRedisPendingAutoConfiguration {
     }
 
     /**
+     * MyBatis就绪后提供可信查询/持久占用端口；参见详细设计3章、8.2.1及pro120装配修复。
+     * Mapper扫描在条件解析之后完成，不能按Mapper存在性提前跳过；必需参数在实例化时解析。
+     */
+    @Bean
+    @ConditionalOnBean(SqlSessionFactory.class)
+    @ConditionalOnMissingBean(MybatisRechargeOrderQueryAdapter.class)
+    public MybatisRechargeOrderQueryAdapter mybatisRechargeOrderQueryAdapter(
+            McOrderMapper orderMapper, RechargeOrderExtMapper extMapper) {
+        return new MybatisRechargeOrderQueryAdapter(orderMapper, extMapper);
+    }
+
+    /**
      * 创建 V1 查单/作废共用的订单快照查询端口。
      *
      * <p>参见 {@code docs/交行直充业务系统详细设计.md}「3. API/V1 接入层」和「9.2 作废设计」。
@@ -122,27 +135,24 @@ public class TradeEngineRedisPendingAutoConfiguration {
      * 后置自动配置中兜底创建真实端口：Redis 始终作为受理期短期事实来源；MySQL Mapper 已存在时再叠加最终事实兜底。
      */
     @Bean
+    @org.springframework.context.annotation.Primary
     @ConditionalOnBean(ReactiveStringRedisTemplate.class)
-    @ConditionalOnMissingBean(RechargeOrderQueryPort.class)
+    @ConditionalOnMissingBean(value = RechargeOrderQueryPort.class, ignored = MybatisRechargeOrderQueryAdapter.class)
     public RechargeOrderQueryPort rechargeOrderQueryPort(
             ReactiveStringRedisTemplate redisTemplate,
             RechargeRedisKeyBuilder keyBuilder,
             TradeEngineProperties properties,
-            ObjectProvider<McOrderMapper> orderMapperProvider,
-            ObjectProvider<RechargeOrderExtMapper> extMapperProvider) {
+            ObjectProvider<MybatisRechargeOrderQueryAdapter> mysqlQueryProvider) {
         int timeoutMs = Math.max(100, properties.getRedis().getWaitTimeoutMs() * 5);
         RechargeOrderQueryPort redisQueryPort = new RedisRechargeOrderQueryAdapter(
                 redisTemplate,
                 keyBuilder,
                 Duration.ofMillis(timeoutMs));
-        McOrderMapper orderMapper = orderMapperProvider.getIfAvailable();
-        RechargeOrderExtMapper extMapper = extMapperProvider.getIfAvailable();
-        if (orderMapper == null || extMapper == null) {
+        MybatisRechargeOrderQueryAdapter mysqlQuery = mysqlQueryProvider.getIfAvailable();
+        if (mysqlQuery == null) {
             return redisQueryPort;
         }
-        return new FallbackRechargeOrderQueryAdapter(
-                redisQueryPort,
-                new MybatisRechargeOrderQueryAdapter(orderMapper, extMapper));
+        return new FallbackRechargeOrderQueryAdapter(redisQueryPort, mysqlQuery);
     }
 
     /**

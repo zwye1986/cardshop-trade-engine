@@ -14,6 +14,7 @@ import com.cardshop.trade.engine.application.v1.V1CardApiResultStatus;
 import com.cardshop.trade.engine.application.v1.V1MerchantCommand;
 import com.cardshop.trade.engine.application.v1.V1MerchantProfile;
 import com.cardshop.trade.engine.application.v1.V1MerchantProfilePort;
+import com.cardshop.trade.engine.application.logging.LogStormGuard;
 import com.cardshop.trade.engine.domain.order.LegacyOrderStatusCode;
 import com.cardshop.trade.engine.domain.order.PersistStatus;
 import com.cardshop.trade.engine.domain.order.ValidationStatus;
@@ -31,6 +32,7 @@ import org.springframework.util.StringUtils;
 public class V1QueryRechargeOrderUseCaseService implements QueryRechargeOrderUseCase {
 
     private static final Logger log = LoggerFactory.getLogger(V1QueryRechargeOrderUseCaseService.class);
+    private static final LogStormGuard QUERY_FAILURE_LOG_GUARD = LogStormGuard.defaultGuard();
     private static final String ORDER_STATUS_VALIDATION_FAILED = "VALIDATION_FAILED";
     private static final String ORDER_STATUS_ACCEPT_REJECTED = "ACCEPT_REJECTED";
     private static final String ORDER_STATUS_SUPPLIER_FAILED = "SUPPLIER_FAILED";
@@ -61,7 +63,7 @@ public class V1QueryRechargeOrderUseCaseService implements QueryRechargeOrderUse
     @Override
     public V1CardApiResult queryRechargeOrder(V1MerchantCommand command) {
         Optional<V1MerchantProfile> maybeMerchant = merchantProfilePort.findByAppIdAndOrgCode(command.appId(), command.orgCode());
-        if (maybeMerchant.isEmpty() || !StringUtils.hasText(maybeMerchant.get().aesKey())) {
+        if (maybeMerchant.isEmpty()) {
             log.warn("V1查单商户资料缺失 appId={}, orgCode={}", command.appId(), command.orgCode());
             return V1CardApiResultStatus.AUTH_FAILED.result();
         }
@@ -69,7 +71,7 @@ public class V1QueryRechargeOrderUseCaseService implements QueryRechargeOrderUse
         V1MerchantProfile merchant = maybeMerchant.get();
         V1ProtocolPrecheckResult<V1RechargeOrderQueryRequest> precheck = precheckService.precheckQuery(
                 command.rawBody(),
-                new V1MerchantSecurityProfile(merchant.appId(), merchant.orgCode(), merchant.aesKey()));
+                new V1MerchantSecurityProfile(merchant.appId(), merchant.orgCode(), merchant.aesKey(), command.signingCredential()));
         if (!precheck.valid()) {
             return protocolFailure(precheck.reason());
         }
@@ -78,7 +80,18 @@ public class V1QueryRechargeOrderUseCaseService implements QueryRechargeOrderUse
             return V1CardApiResultStatus.PARAM_ERROR.result();
         }
 
-        return orderQueryPort.findByOrgCodeAndOutOrderSn(merchant.orgCode(), request.outOrderSn())
+        Optional<RechargeOrderSnapshot> snapshot;
+        try {
+            snapshot = orderQueryPort.findByOrgCodeAndOutOrderSn(merchant.orgCode(), request.outOrderSn());
+        } catch (RuntimeException ex) {
+            // 查单热路径采样错误栈；身份冲突和数据库故障都不能伪装不存在，参见详细设计3章。
+            if (QUERY_FAILURE_LOG_GUARD.shouldLog("v1-query.persistence-failure").shouldLog()) {
+                log.error("V1查单持久事实读取失败，需人工核查 orgCode={}, outOrderSn={}",
+                        merchant.orgCode(), request.outOrderSn(), ex);
+            }
+            return V1CardApiResultStatus.SYSTEM_BUSY.result("系统繁忙，请稍后重试或联系人工核查");
+        }
+        return snapshot
                 .map(V1QueryRechargeOrderUseCaseService::snapshotResult)
                 .orElseGet(V1CardApiResultStatus.ORDER_NOT_FOUND::result);
     }
@@ -89,7 +102,11 @@ public class V1QueryRechargeOrderUseCaseService implements QueryRechargeOrderUse
                 snapshot.orderId(),
                 snapshot.outOrderSn(),
                 view.orderStatus(),
-                view.orderStatusDesc()));
+                view.orderStatusDesc(),
+                defaultText(snapshot.stateType(), ""),
+                defaultText(snapshot.useState(), ""),
+                defaultText(snapshot.useTime(), ""),
+                defaultText(snapshot.invalidTime(), "")));
     }
 
     private static OrderView toOrderView(RechargeOrderSnapshot snapshot) {

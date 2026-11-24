@@ -18,11 +18,25 @@ import org.apache.ibatis.annotations.Select;
 @Mapper
 public interface RechargeOrderExtMapper extends BaseMapper<RechargeOrderExtDO> {
 
+    /** 观察不使用查单的缺扩展兼容默认值，显式读取归属与资金裁决；参见详细设计9.3.2。 */
+    @Select("""
+            <script>
+            select order_id,org_code,out_order_sn,persist_status,validation_status,dispatch_allowed,
+                   dispatch_status,supplier_batch_id,balance_reserved,voucher_use_state,voucher_use_time,
+                   voucher_invalid_time,balance_release_authorized_at,balance_release_event_id,
+                   balance_release_amount,balance_no_release_decided_at,balance_no_release_event_id
+            from recharge_order_ext where order_id=#{orderId}
+            <if test="lock">for update</if>
+            </script>
+            """)
+    RechargeOrderExtDO selectInvalidationOrder(@Param("orderId") String orderId, @Param("lock") boolean lock);
+
     /**
      * 插入或推进订单持久化状态。
      */
     @Insert("""
             insert into recharge_order_ext (
+              supplier_batch_id,
               order_id,
               org_code,
               out_order_sn,
@@ -46,6 +60,7 @@ public interface RechargeOrderExtMapper extends BaseMapper<RechargeOrderExtDO> {
               updated_at
             )
             values (
+              #{supplierBatchId},
               #{orderId},
               #{orgCode},
               #{outOrderSn},
@@ -107,6 +122,7 @@ public interface RechargeOrderExtMapper extends BaseMapper<RechargeOrderExtDO> {
     @Insert("""
             <script>
             insert into recharge_order_ext (
+              supplier_batch_id,
               order_id,
               org_code,
               out_order_sn,
@@ -132,6 +148,7 @@ public interface RechargeOrderExtMapper extends BaseMapper<RechargeOrderExtDO> {
             values
             <foreach collection="rows" item="row" separator=",">
             (
+              #{row.supplierBatchId},
               #{row.orderId},
               #{row.orgCode},
               #{row.outOrderSn},
@@ -195,10 +212,14 @@ public interface RechargeOrderExtMapper extends BaseMapper<RechargeOrderExtDO> {
     @Select("""
             <script>
             select
+              supplier_batch_id,
               order_id,
               org_code,
               out_order_sn,
               persist_status,
+              request_hash,
+              request_hash_version,
+              request_hash_alg,
               persisted_version
             from recharge_order_ext
             where order_id in
@@ -216,6 +237,20 @@ public interface RechargeOrderExtMapper extends BaseMapper<RechargeOrderExtDO> {
         return selectOne(new LambdaQueryWrapper<RechargeOrderExtDO>()
                 .eq(RechargeOrderExtDO::getOrderId, orderId)
                 .last("limit 1"));
+    }
+
+    /** 主单锁后读取归属、券事实及两类互斥资金裁决，由事务边界整体校验。参见详细设计9.8。 */
+    default RechargeOrderExtDO lockFulfillmentOrder(String orderId) {
+        return selectOne(new LambdaQueryWrapper<RechargeOrderExtDO>()
+                .select(RechargeOrderExtDO::getOrderId, RechargeOrderExtDO::getOrgCode,
+                        RechargeOrderExtDO::getOutOrderSn, RechargeOrderExtDO::getPersistStatus,
+                        RechargeOrderExtDO::getBalanceReserved, RechargeOrderExtDO::getDispatchStatus,
+                        RechargeOrderExtDO::getVoucherUseState, RechargeOrderExtDO::getVoucherUseTime,
+                        RechargeOrderExtDO::getVoucherInvalidTime,
+                        RechargeOrderExtDO::getBalanceReleaseAuthorizedAt,
+                        RechargeOrderExtDO::getBalanceReleaseEventId, RechargeOrderExtDO::getBalanceReleaseAmount,
+                        RechargeOrderExtDO::getBalanceNoReleaseDecidedAt, RechargeOrderExtDO::getBalanceNoReleaseEventId)
+                .eq(RechargeOrderExtDO::getOrderId, orderId).last("for update"));
     }
 
     /**

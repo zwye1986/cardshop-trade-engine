@@ -24,6 +24,7 @@ import com.cardshop.trade.engine.application.recharge.MarkPersistStateResult;
 import com.cardshop.trade.engine.application.recharge.RechargeSupplierGatewayPort;
 import com.cardshop.trade.engine.application.recharge.SupplierQueryOutboxPort;
 import com.cardshop.trade.engine.application.v1.RechargeOrderQueryPort;
+import com.cardshop.trade.engine.application.v1.RechargeOrderExistencePort;
 import com.cardshop.trade.engine.application.v1.V1MerchantProfilePort;
 import com.cardshop.trade.engine.application.v1.CachedV1MerchantProfilePort;
 import com.cardshop.trade.engine.application.v1.CachedV1ProductCandidateSelector;
@@ -103,9 +104,60 @@ import reactor.core.publisher.Mono;
  * local profile 排除 Redis 自动配置时不能因为缺少客户端导致应用启动失败。
  */
 class TradeEngineInfrastructureConfigurationTest {
+    @Test void bindsBankRegistrationAndPreparesTaskWithSendingDisabledAndNoMerchantSigningStore() {
+        new ApplicationContextRunner().withUserConfiguration(TradeEngineInfrastructureConfiguration.class)
+                .withPropertyValues(
+                    "trade.engine.notify.bocom.merchants[A35].route-version=r1",
+                    "trade.engine.notify.bocom.merchants[A35].gateway-url=https://bank.invalid/api/trade/J_IEP_001_2104/v1",
+                    "trade.engine.notify.bocom.merchants[A35].protocol=contract",
+                    "trade.engine.notify.bocom.merchants[A35].app-id=app",
+                    "trade.engine.notify.bocom.merchants[A35].private-key-ref=pk1",
+                    "trade.engine.notify.bocom.merchants[A35].bank-public-key-ref=bk1")
+                .run(context->{
+                    assertThat(context).hasNotFailed();
+                    var preparation=context.getBean(com.cardshop.trade.engine.application.recharge.MerchantNotifyPreparationService.class);
+                    var order=new com.cardshop.trade.engine.application.recharge.RechargeFulfillmentOrder("O1","OUT1","A35","synthetic",
+                            "P","C","MINISO",100,"",12,"DB_PERSISTED","PASSED",true,true);
+                    var task=preparation.orderStatus(order,"12",10).orElseThrow();
+                    assertThat(task.deliveryChannel()).isEqualTo(com.cardshop.trade.engine.application.recharge.NotifyDeliveryChannel.BOCOM_OPENAPI);
+                    assertThat(task.payload()).doesNotContainKeys("sign","keyId");
+                    assertThat(context.getBean(com.cardshop.trade.engine.application.recharge.MerchantNotifyClientPort.class))
+                            .isInstanceOf(com.cardshop.trade.engine.infrastructure.notify.RoutingMerchantNotifyClientAdapter.class);
+                });
+    }
 
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
             .withUserConfiguration(TradeEngineInfrastructureConfiguration.class);
+
+    @Test
+    void supplierMockRouteRemainsDefaultAndRealMinisoRequiresDurableStore() {
+        contextRunner.withPropertyValues("trade.engine.supplier.http-enabled=true").run(context -> {
+            assertThat(context).hasSingleBean(RechargeSupplierGatewayPort.class);
+            assertThat(context.getBean(RechargeSupplierGatewayPort.class))
+                    .isInstanceOf(com.cardshop.trade.engine.infrastructure.supplier.HttpRechargeSupplierGatewayAdapter.class);
+        });
+        contextRunner.withPropertyValues("trade.engine.supplier.http-enabled=true",
+                "trade.engine.supplier.miniso.enabled=true").run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
+    void realMinisoRouteIsExplicitAndKeepsOtherChannelsOnGenericGateway() {
+        contextRunner.withBean(com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoReceiptMapper.class,
+                () -> interfaceProxy(com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoReceiptMapper.class))
+                .withBean(com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoCouponGuardMapper.class,
+                        () -> interfaceProxy(com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoCouponGuardMapper.class))
+                .withPropertyValues("trade.engine.supplier.http-enabled=true", "trade.engine.supplier.miniso.enabled=true",
+                        "trade.engine.supplier.miniso.base-url=https://miniso.example.test",
+                        "trade.engine.supplier.miniso.tripartite=test", "trade.engine.supplier.miniso.key=test-only-key")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    var gateway = context.getBean(RechargeSupplierGatewayPort.class);
+                    assertThat(gateway).isInstanceOf(com.cardshop.trade.engine.infrastructure.supplier.MinisoRoutingSupplierGateway.class);
+                    var response = gateway.query(new com.cardshop.trade.engine.application.recharge.SupplierQueryGatewayRequest(
+                            "event","ORDER","OUT","A39","13800138000","OTHER",java.util.Map.of()));
+                    assertThat(response.responseCode()).isEqualTo("SUPPLIER_QUERY_NOT_CONFIGURED");
+                });
+    }
 
     @Test
     void defaultsRedisWritesToFailClosedUntilExplicitlyEnabled() {
@@ -159,6 +211,7 @@ class TradeEngineInfrastructureConfigurationTest {
                 .withBean(ReactiveStringRedisTemplate.class, TradeEngineInfrastructureConfigurationTest::redisTemplate)
                 .run(context -> {
                     assertThat(context).hasSingleBean(RechargeOrderQueryPort.class);
+                    assertThat(context).doesNotHaveBean(RechargeOrderExistencePort.class);
                     assertThat(context.getBean(RechargeOrderQueryPort.class))
                             .isInstanceOf(RedisRechargeOrderQueryAdapter.class);
                 });
@@ -171,9 +224,48 @@ class TradeEngineInfrastructureConfigurationTest {
                 .withBean(McOrderMapper.class, () -> mapperProxy(McOrderMapper.class))
                 .withBean(RechargeOrderExtMapper.class, () -> mapperProxy(RechargeOrderExtMapper.class))
                 .run(context -> {
-                    assertThat(context).hasSingleBean(RechargeOrderQueryPort.class);
+                    assertThat(context.getBeansOfType(RechargeOrderQueryPort.class)).hasSize(2);
+                    assertThat(context).hasSingleBean(RechargeOrderExistencePort.class);
                     assertThat(context.getBean(RechargeOrderQueryPort.class))
                             .isInstanceOf(FallbackRechargeOrderQueryAdapter.class);
+                    assertThat(new org.springframework.beans.DirectFieldAccessor(context.getBean(RechargeOrderQueryPort.class))
+                            .getPropertyValue("fallback")).isSameAs(context.getBean(RechargeOrderExistencePort.class));
+                });
+    }
+
+    @Test
+    void lateRedisConfigurationAlsoProvidesTrustedPersistenceCapability() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(TradeEngineRedisPendingAutoConfiguration.class))
+                .withBean(org.apache.ibatis.session.SqlSessionFactory.class,
+                        () -> mapperProxy(org.apache.ibatis.session.SqlSessionFactory.class))
+                .withBean(TradeEngineProperties.class, TradeEngineProperties::new)
+                .withBean(RechargeRedisKeyBuilder.class, () -> new RechargeRedisKeyBuilder("test", 1))
+                .withBean(Clock.class, Clock::systemUTC)
+                .withBean(ReactiveStringRedisTemplate.class, TradeEngineInfrastructureConfigurationTest::redisTemplate)
+                .withBean(McOrderMapper.class, () -> mapperProxy(McOrderMapper.class))
+                .withBean(RechargeOrderExtMapper.class, () -> mapperProxy(RechargeOrderExtMapper.class))
+                .run(context -> {
+                    assertThat(context).hasSingleBean(RechargeOrderExistencePort.class);
+                    assertThat(context.getBean(RechargeOrderQueryPort.class)).isInstanceOf(FallbackRechargeOrderQueryAdapter.class);
+                    assertThat(new org.springframework.beans.DirectFieldAccessor(context.getBean(RechargeOrderQueryPort.class))
+                            .getPropertyValue("fallback")).isSameAs(context.getBean(RechargeOrderExistencePort.class));
+                });
+    }
+
+    @Test
+    void normalAndLateConfigurationsShareOneMysqlAdapterAndPrimaryRedisFallback() {
+        contextRunner
+                .withConfiguration(AutoConfigurations.of(TradeEngineRedisPendingAutoConfiguration.class))
+                .withBean(Clock.class, Clock::systemUTC)
+                .withBean(ReactiveStringRedisTemplate.class, TradeEngineInfrastructureConfigurationTest::redisTemplate)
+                .withBean(McOrderMapper.class, () -> mapperProxy(McOrderMapper.class))
+                .withBean(RechargeOrderExtMapper.class, () -> mapperProxy(RechargeOrderExtMapper.class))
+                .run(context -> {
+                    assertThat(context).hasSingleBean(RechargeOrderExistencePort.class);
+                    assertThat(context.getBean(RechargeOrderQueryPort.class)).isInstanceOf(FallbackRechargeOrderQueryAdapter.class);
+                    assertThat(new org.springframework.beans.DirectFieldAccessor(context.getBean(RechargeOrderQueryPort.class))
+                            .getPropertyValue("fallback")).isSameAs(context.getBean(RechargeOrderExistencePort.class));
                 });
     }
 
@@ -539,6 +631,8 @@ class TradeEngineInfrastructureConfigurationTest {
                 .withBean(SupplierQueryOutboxPort.class, () -> interfaceProxy(SupplierQueryOutboxPort.class))
                 .withBean(DirectRechargeFrequencyPort.class, () -> interfaceProxy(DirectRechargeFrequencyPort.class))
                 .withBean(BalanceDeltaFlushOutboxPort.class, BalanceDeltaFlushOutboxPort::noop)
+                .withBean(com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort.class,
+                        () -> interfaceProxy(com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort.class))
                 .withBean(RechargeNotifyTaskPort.class, () -> interfaceProxy(RechargeNotifyTaskPort.class))
                 .withBean(MerchantNotifyPayloadSigner.class, () -> interfaceProxy(MerchantNotifyPayloadSigner.class))
                 .run(context -> {
@@ -557,6 +651,8 @@ class TradeEngineInfrastructureConfigurationTest {
                 .withBean(SupplierQueryOutboxPort.class, () -> interfaceProxy(SupplierQueryOutboxPort.class))
                 .withBean(DirectRechargeFrequencyPort.class, () -> interfaceProxy(DirectRechargeFrequencyPort.class))
                 .withBean(BalanceDeltaFlushOutboxPort.class, BalanceDeltaFlushOutboxPort::noop)
+                .withBean(com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort.class,
+                        () -> interfaceProxy(com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort.class))
                 .withBean(RechargeNotifyTaskPort.class, () -> interfaceProxy(RechargeNotifyTaskPort.class))
                 .withBean(V1MerchantProfilePort.class, () -> interfaceProxy(V1MerchantProfilePort.class))
                 .run(context -> assertThat(context).hasSingleBean(RechargeOutboxWorkerService.class));
@@ -572,6 +668,8 @@ class TradeEngineInfrastructureConfigurationTest {
                 .withBean(SupplierQueryOutboxPort.class, () -> interfaceProxy(SupplierQueryOutboxPort.class))
                 .withBean(DirectRechargeFrequencyPort.class, () -> interfaceProxy(DirectRechargeFrequencyPort.class))
                 .withBean(BalanceDeltaFlushOutboxPort.class, BalanceDeltaFlushOutboxPort::noop)
+                .withBean(com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort.class,
+                        () -> interfaceProxy(com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort.class))
                 .withBean(RechargeNotifyTaskPort.class, () -> interfaceProxy(RechargeNotifyTaskPort.class))
                 .withBean(V1MerchantProfilePort.class, () -> interfaceProxy(V1MerchantProfilePort.class))
                 .run(context -> {
@@ -591,6 +689,8 @@ class TradeEngineInfrastructureConfigurationTest {
                 .withBean(SupplierQueryOutboxPort.class, () -> interfaceProxy(SupplierQueryOutboxPort.class))
                 .withBean(DirectRechargeFrequencyPort.class, () -> interfaceProxy(DirectRechargeFrequencyPort.class))
                 .withBean(BalanceDeltaFlushOutboxPort.class, BalanceDeltaFlushOutboxPort::noop)
+                .withBean(com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort.class,
+                        () -> interfaceProxy(com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort.class))
                 .withBean(RechargeNotifyTaskPort.class, () -> interfaceProxy(RechargeNotifyTaskPort.class))
                 .withBean(V1MerchantProfilePort.class, () -> interfaceProxy(V1MerchantProfilePort.class))
                 .run(context -> {

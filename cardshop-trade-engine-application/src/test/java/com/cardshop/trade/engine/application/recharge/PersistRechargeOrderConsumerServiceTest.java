@@ -29,6 +29,15 @@ class PersistRechargeOrderConsumerServiceTest {
     private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-07-07T01:30:00Z"), ZoneOffset.UTC);
 
     @Test
+    void mqFallbackSnapshotAndAcceptCommandDoNotBindSigningKey() {
+        var snapshot = PersistOrderSnapshot.fromInitialSnapshot(message(1L));
+        assertThat(java.util.Arrays.stream(snapshot.getClass().getRecordComponents()).map(java.lang.reflect.RecordComponent::getName))
+                .doesNotContain("signingKeyId");
+        assertThat(java.util.Arrays.stream(snapshot.toAcceptCommand(1000L, 2000L).getClass().getRecordComponents())
+                .map(java.lang.reflect.RecordComponent::getName)).doesNotContain("signingKeyId");
+    }
+
+    @Test
     void persistsMqInitialSnapshotAndMarksRedisAfterMysqlCommit() {
         RecordingSnapshotPort snapshotPort = new RecordingSnapshotPort(Optional.empty());
         RecordingPersistencePort persistencePort = new RecordingPersistencePort();
@@ -468,7 +477,8 @@ class PersistRechargeOrderConsumerServiceTest {
         assertThat(result.persistedCount()).isEqualTo(1);
         assertThat(result.skippedAlreadyPersistedCount()).isZero();
         assertThat(persistedStatePort.probes)
-                .containsExactly(new PersistedOrderProbe("A36", "OUT-1001", "ORDER-1001", 2L));
+                .containsExactly(new PersistedOrderProbe("A36", "OUT-1001", "ORDER-1001", 2L,
+                        5200L, "request-hash-1001", "v1", "SHA-256"));
         assertThat(batchPersistencePort.withOutboxCalls).hasSize(1);
         assertThat(batchPersistencePort.withOutboxCalls.getFirst().getFirst().snapshot().orderVersion()).isEqualTo(2L);
         assertThat(reliabilityPort.lastPersistedVersion).isEqualTo(2L);
@@ -580,6 +590,7 @@ class PersistRechargeOrderConsumerServiceTest {
                         Map.entry("order_id", orderId),
                         Map.entry("org_code", "A36"),
                         Map.entry("app_id", "app-gray"),
+                        Map.entry("signing_key_id", "bound-key"),
                         Map.entry("out_order_sn", outOrderSn),
                         Map.entry("product_id", "PARENT-100"),
                         Map.entry("selected_product_id", "SKU-100"),
@@ -619,6 +630,7 @@ class PersistRechargeOrderConsumerServiceTest {
                         Map.entry("order_id", "ORDER-1001"),
                         Map.entry("org_code", "A36"),
                         Map.entry("app_id", "app-gray"),
+                        Map.entry("signing_key_id", "bound-key"),
                         Map.entry("out_order_sn", "OUT-1001"),
                         Map.entry("product_id", "PARENT-100"),
                         Map.entry("selected_product_id", "SKU-100"),
@@ -779,9 +791,9 @@ class PersistRechargeOrderConsumerServiceTest {
         public Set<PersistedOrderProbe> findPersistedAtLeast(Collection<PersistedOrderProbe> requestedProbes) {
             batchLookupCalls++;
             probes.addAll(requestedProbes);
-            Set<PersistedOrderProbe> result = new HashSet<>(requestedProbes);
-            result.retainAll(alreadyPersisted);
-            return result;
+            return requestedProbes.stream().filter(probe -> alreadyPersisted.contains(new PersistedOrderProbe(
+                    probe.orgCode(), probe.outOrderSn(), probe.orderId(), probe.orderVersion())))
+                    .collect(java.util.stream.Collectors.toSet());
         }
     }
 

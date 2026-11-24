@@ -1,0 +1,26 @@
+databaseChangeLog:
+  - changeSet:
+      id: 0027-admin-order-route
+      author: cardshop
+      comment: 管理端首次录入固定归属，保留人工来源，参见详细设计「管理端人工录入名创直充」。
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE recharge_admin_order_route (
+                org_code varchar(255) NOT NULL COMMENT '机构号',
+                out_order_sn varchar(255) NOT NULL COMMENT '规范外部单号，含人工录入前缀',
+                owner varchar(8) NOT NULL COMMENT '首次录入归属：ENGINE或LEGACY',
+                order_id varchar(100) DEFAULT NULL COMMENT '引擎人工单预分配的平台订单号',
+                request_hash char(64) NOT NULL COMMENT '首次录入的请求摘要',
+                parent_product_id varchar(255) DEFAULT NULL COMMENT '录入父商品号',
+                account varchar(255) DEFAULT NULL COMMENT '录入直充账号',
+                num bigint DEFAULT NULL COMMENT '录入数量',
+                account_name varchar(255) DEFAULT NULL COMMENT '充值账号姓名',
+                operator_id bigint NOT NULL COMMENT '首次录入的后台用户ID',
+                created_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '首次确定归属时间',
+                PRIMARY KEY (org_code,out_order_sn),
+                UNIQUE KEY uk_admin_route_order_id (order_id)
+              ) ENGINE=InnoDB COMMENT='后台人工订单归属，身份列沿用业务库排序规则';
+      rollback:
+        - sql:
+            sql: SELECT 1

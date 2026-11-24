@@ -7,15 +7,18 @@ import com.baomidou.mybatisplus.core.injector.DefaultSqlInjector;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
 import com.cardshop.trade.engine.application.recharge.AcceptAnomalyCheckRepositoryPort;
 import com.cardshop.trade.engine.application.recharge.BalanceDeltaFlushOutboxPort;
+import com.cardshop.trade.engine.application.recharge.BalanceReservationReleasePort;
 import com.cardshop.trade.engine.application.recharge.PersistedOrderStatePort;
 import com.cardshop.trade.engine.application.recharge.RechargeBalanceDeltaFlushPort;
 import com.cardshop.trade.engine.application.recharge.RechargeFulfillmentOrderPort;
 import com.cardshop.trade.engine.application.recharge.RechargeNotifyTaskPort;
+import com.cardshop.trade.engine.application.recharge.RechargeOrderFundsPort;
 import com.cardshop.trade.engine.application.recharge.RechargeOrderBatchPersistencePort;
 import com.cardshop.trade.engine.application.recharge.RechargeOrderPersistencePort;
 import com.cardshop.trade.engine.application.recharge.RechargeOutboxPort;
 import com.cardshop.trade.engine.application.recharge.RechargePersistOutboxAsyncWriter;
 import com.cardshop.trade.engine.infrastructure.observability.TradeEngineObservabilityMetrics;
+import com.cardshop.trade.engine.infrastructure.persistence.MinisoReceiptStore;
 import com.cardshop.trade.engine.infrastructure.persistence.MybatisAcceptAnomalyCheckRepositoryAdapter;
 import com.cardshop.trade.engine.infrastructure.persistence.MybatisBalanceDeltaOutboxWriteAdapter;
 import com.cardshop.trade.engine.infrastructure.persistence.MybatisBatchRechargeOrderPersistenceAdapter;
@@ -25,11 +28,13 @@ import com.cardshop.trade.engine.infrastructure.persistence.MybatisRechargeDispa
 import com.cardshop.trade.engine.infrastructure.persistence.MybatisRechargeFulfillmentOrderAdapter;
 import com.cardshop.trade.engine.infrastructure.persistence.MybatisRechargeNotifyTaskAdapter;
 import com.cardshop.trade.engine.infrastructure.persistence.MybatisRechargeOrderPersistenceAdapter;
+import com.cardshop.trade.engine.infrastructure.persistence.MybatisRechargeOrderFundsAdapter;
 import com.cardshop.trade.engine.infrastructure.persistence.MybatisRechargePersistOutboxAsyncWriter;
 import com.cardshop.trade.engine.infrastructure.persistence.mapper.McDepartRecordMapper;
 import com.cardshop.trade.engine.infrastructure.persistence.mapper.McExtDepartMapper;
 import com.cardshop.trade.engine.infrastructure.persistence.mapper.McOrderMapper;
 import com.cardshop.trade.engine.infrastructure.persistence.mapper.McOrderSupplierFlowMapper;
+import com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoReceiptMapper;
 import com.cardshop.trade.engine.infrastructure.persistence.mapper.RechargeAcceptAnomalyMapper;
 import com.cardshop.trade.engine.infrastructure.persistence.mapper.RechargeBalanceDeltaOutboxMapper;
 import com.cardshop.trade.engine.infrastructure.persistence.mapper.RechargeDispatchOutboxMapper;
@@ -81,6 +86,48 @@ import org.springframework.transaction.PlatformTransactionManager;
 })
 @ConditionalOnClass({MybatisPlusAutoConfiguration.class, MybatisRechargeOrderPersistenceAdapter.class})
 public class TradeEngineMybatisPersistenceAutoConfiguration {
+    /** 独立资金入口在事务管理器与MyBatis就绪后创建；缺依赖时不启用可写Worker。 */
+    @Bean
+    @ConditionalOnBean({SqlSessionFactory.class, PlatformTransactionManager.class,
+            BalanceReservationReleasePort.class})
+    @ConditionalOnMissingBean(RechargeOrderFundsPort.class)
+    public RechargeOrderFundsPort rechargeOrderFundsPort(
+            BalanceReservationReleasePort redis, RechargeFulfillmentOrderPort orders,
+            BalanceDeltaFlushOutboxPort deltas,
+            RechargeBalanceDeltaOutboxMapper deltaMapper,
+            MinisoReceiptMapper receipts,
+            ObjectProvider<com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection> protection,
+            PlatformTransactionManager transactionManager) {
+        return new MybatisRechargeOrderFundsAdapter(
+                redis, orders, deltas, deltaMapper, receipts, protection::getIfAvailable, transactionManager,
+                MybatisRechargeOrderFundsAdapter.DEFAULT_TRANSACTION_TIMEOUT_SECONDS);
+    }
+
+    /** 请求身份必须在发送前可靠登记；参见详细设计「交行 2104 通知实施细化」。 */
+    @Bean
+    @ConditionalOnBean(SqlSessionFactory.class)
+    @ConditionalOnMissingBean(com.cardshop.trade.engine.application.recharge.MerchantNotifyAttemptPort.class)
+    public com.cardshop.trade.engine.application.recharge.MerchantNotifyAttemptPort merchantNotifyAttemptPort(
+            com.cardshop.trade.engine.infrastructure.persistence.mapper.RechargeNotifyAttemptMapper mapper, Clock clock) {
+        return new com.cardshop.trade.engine.infrastructure.persistence.MybatisMerchantNotifyAttemptAdapter(mapper,clock);
+    }
+
+    /** 密钥持久化依赖MySQL；未提供独立主密钥时装配不可用端口，入口拒绝签发，参见详细设计3.1。 */
+    @Bean
+    @ConditionalOnBean(SqlSessionFactory.class)
+    @ConditionalOnMissingBean(com.cardshop.trade.engine.application.v1.crypto.V12SigningCredentialStorePort.class)
+    public com.cardshop.trade.engine.application.v1.crypto.V12SigningCredentialStorePort v12CredentialStore(
+            org.springframework.beans.factory.ObjectProvider<com.cardshop.trade.engine.infrastructure.persistence.mapper.V12SigningKeyMapper> mapper,
+            org.springframework.beans.factory.ObjectProvider<org.springframework.transaction.PlatformTransactionManager> transactionManager,
+            TradeEngineProperties properties) {
+        if (properties.getV1().getSigningKeyEncryptionKey().isBlank()) {
+            return com.cardshop.trade.engine.application.v1.crypto.V12SigningCredentialStorePort.unavailable();
+        }
+        return new com.cardshop.trade.engine.infrastructure.persistence.MybatisV12SigningCredentialStore(mapper.getObject(),
+                new com.cardshop.trade.engine.infrastructure.security.V12KeyEnvelope(
+                        properties.getV1().getSigningKeyEncryptionKey()), transactionManager.getObject());
+    }
+
 
     /**
      * 创建 Redis/MQ 到 MySQL 异步落库端口。
@@ -185,7 +232,7 @@ public class TradeEngineMybatisPersistenceAutoConfiguration {
     }
 
     /**
-     * 创建 writer 专用 SqlSessionFactory，只注册两张 outbox Mapper。
+     * 创建 writer 专用 SqlSessionFactory，同时提供已提交事实身份读取；参见详细设计8.2.1。
      */
     @Bean(name = "persistOutboxWriterSqlSessionFactory", autowireCandidate = false)
     @ConditionalOnBean(name = "persistOutboxWriterDataSource")
@@ -196,6 +243,8 @@ public class TradeEngineMybatisPersistenceAutoConfiguration {
         MybatisConfiguration configuration = new MybatisConfiguration();
         configuration.addMapper(RechargeDispatchOutboxMapper.class);
         configuration.addMapper(RechargeBalanceDeltaOutboxMapper.class);
+        configuration.addMapper(McOrderMapper.class);
+        configuration.addMapper(RechargeOrderExtMapper.class);
         GlobalConfig globalConfig = new GlobalConfig();
         globalConfig.setSqlInjector(new DefaultSqlInjector());
 
@@ -237,8 +286,8 @@ public class TradeEngineMybatisPersistenceAutoConfiguration {
     @Bean
     @ConditionalOnBean(SqlSessionFactory.class)
     @ConditionalOnMissingBean(PersistedOrderStatePort.class)
-    public PersistedOrderStatePort persistedOrderStatePort(RechargeOrderExtMapper extMapper) {
-        return new MybatisPersistedOrderStateAdapter(extMapper);
+    public PersistedOrderStatePort persistedOrderStatePort(McOrderMapper orderMapper, RechargeOrderExtMapper extMapper) {
+        return new MybatisPersistedOrderStateAdapter(orderMapper, extMapper);
     }
 
     /**
@@ -255,8 +304,15 @@ public class TradeEngineMybatisPersistenceAutoConfiguration {
     public MybatisRechargeDispatchOutboxAdapter rechargeOutboxPort(
             RechargeDispatchOutboxMapper dispatchOutboxMapper,
             ObjectMapper objectMapper,
-            Clock clock) {
-        return new MybatisRechargeDispatchOutboxAdapter(dispatchOutboxMapper, objectMapper, clock);
+            Clock clock, McOrderMapper orders, RechargeOrderExtMapper ext,
+            com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoWriteOffEventMapper events,
+            MinisoReceiptMapper receipts,
+            com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoCouponGuardMapper guards,
+            ObjectProvider<com.cardshop.trade.engine.application.recharge.MinisoWriteOffProtection> protection,
+            ObjectProvider<RechargeFulfillmentOrderPort> fulfillment,
+            PlatformTransactionManager transactionManager) {
+        return new MybatisRechargeDispatchOutboxAdapter(dispatchOutboxMapper, objectMapper, clock,
+                orders, ext, events, receipts, guards, protection::getIfAvailable, fulfillment::getIfAvailable, transactionManager);
     }
 
     /**
@@ -289,14 +345,23 @@ public class TradeEngineMybatisPersistenceAutoConfiguration {
             McOrderMapper orderMapper,
             RechargeOrderExtMapper extMapper,
             McOrderSupplierFlowMapper flowMapper,
+            ObjectProvider<MinisoReceiptStore> minisoReceipts,
+            McDepartRecordMapper departRecords,
+            RechargeDispatchOutboxMapper dispatchEvents,
+            RechargeBalanceDeltaOutboxMapper balanceDeltas,
             ObjectMapper objectMapper,
             Clock clock) {
+        // 参见详细设计「名创 MINISO 专属协议实施约束」：后置端口也必须接入凭据事务，不能遗漏普通配置的依赖。
         return new MybatisRechargeFulfillmentOrderAdapter(
                 orderMapper,
                 extMapper,
                 flowMapper,
                 objectMapper,
-                clock);
+                clock,
+                minisoReceipts::getObject,
+                departRecords,
+                dispatchEvents,
+                balanceDeltas);
     }
 
     /**

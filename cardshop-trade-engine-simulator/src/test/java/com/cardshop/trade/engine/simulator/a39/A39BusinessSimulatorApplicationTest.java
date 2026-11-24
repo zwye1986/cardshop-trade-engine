@@ -156,6 +156,11 @@ class A39BusinessSimulatorApplicationTest {
 
     private static final class SingleCreateClient implements V1CardApiClient {
 
+        @Override
+        public ApiResponse invalidRechargeOrder(String token, Map<String, Object> payload, boolean sm4Enabled, String aesKey) {
+            throw new AssertionError("load mode must not invalidate orders");
+        }
+
         private final ApiResponse response;
         private int createCount;
         private int queryCount;
@@ -165,8 +170,8 @@ class A39BusinessSimulatorApplicationTest {
         }
 
         @Override
-        public String getToken(String appId, String appSecret) {
-            return "token";
+        public Credentials getToken(String appId, String appSecret) {
+            return new Credentials("token", "test-key", TestKeys.KEY);
         }
 
         @Override
@@ -185,11 +190,16 @@ class A39BusinessSimulatorApplicationTest {
 
     private static final class TokenFailureClient implements V1CardApiClient {
 
+        @Override
+        public ApiResponse invalidRechargeOrder(String token, Map<String, Object> payload, boolean sm4Enabled, String aesKey) {
+            throw new AssertionError("load mode must not invalidate orders");
+        }
+
         private int createCount;
         private int queryCount;
 
         @Override
-        public String getToken(String appId, String appSecret) {
+        public Credentials getToken(String appId, String appSecret) {
             throw new IllegalStateException("token service unavailable");
         }
 

@@ -47,6 +47,9 @@ local now = ARGV[27]
 local nextRetryTime = ARGV[28]
 local pendingTtlMs = tonumber(ARGV[29])
 local nonceTtlMs = tonumber(ARGV[30])
+-- 名创冻结批次追加在合同末尾，兼容旧请求；参见详细设计名创实施约束。
+local supplierBatchId = ARGV[31] or ''
+-- V1.2非秘密密钥标识与订单原子写入；重复请求在前置幂等分支返回，不覆盖绑定。
 
 -- 父商品选品快照与子商品配置字段属于 Java/Redis/Lua 跨语言合同；参见详细设计「6. Redis 受理与缓存层」。
 local FIELD_PRODUCT_ID = 'product_id'
@@ -207,6 +210,7 @@ redis.call('HSET', KEYS[3],
   'product_type', productType,
   'coupon_type', couponType,
   'supplier_channel', supplierChannel,
+  'supplier_batch_id', supplierBatchId,
   'request_hash', requestHash,
   'request_hash_version', requestHashVersion,
   'request_hash_alg', requestHashAlg,
@@ -224,11 +228,14 @@ redis.call('HSET', KEYS[3],
 )
 
 redis.call('HSET', KEYS[4],
+  'org_code', orgCode,
   'order_id', orderId,
   'out_order_sn', outOrderSn,
   'request_hash', requestHash,
   'amount', tostring(amount),
   'status', dispatchAllowed and 'PENDING_MQ' or 'NONE',
+  -- 详细设计9.2：资金状态独立于持久化状态，成功消费确认不得冒充退款释放。
+  'funds_status', balanceReserved and 'RESERVED' or 'NONE',
   'created_at', now,
   'updated_at', now
 )
@@ -256,7 +263,9 @@ redis.call('ZADD', KEYS[12], nextRetryTime, orgCode)
 
 redis.call('PEXPIRE', KEYS[2], pendingTtlMs)
 redis.call('PEXPIRE', KEYS[3], pendingTtlMs)
-redis.call('PEXPIRE', KEYS[4], pendingTtlMs)
+-- 详细设计9.2独立资金协议：真实预扣凭证不随业务快照过期；无预扣记录仍按受理期清理。
+if balanceReserved then redis.call('PERSIST', KEYS[4])
+else redis.call('PEXPIRE', KEYS[4], pendingTtlMs) end
 redis.call('PEXPIRE', KEYS[6], pendingTtlMs)
 redis.call('PEXPIRE', KEYS[7], pendingTtlMs)
 redis.call('PEXPIRE', KEYS[8], nonceTtlMs)

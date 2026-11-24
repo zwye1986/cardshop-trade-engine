@@ -20,7 +20,7 @@
 
 ## 关联测试辅助前端
 
-dev/test 集成测试阶段同时维护独立前端项目 `/Users/mac/Documents/codeSpace/frontend/cardshop-trade-engine-test-console`。该前端用于发送 V1/Actuator 请求、生成 curl、聚合 Redis/RabbitMQ/MySQL 证据和导出执行记录 Markdown。两个项目不在同一个 Git 仓库中，但接口、观测指标、Redis pending 补投入口和集成测试用例变更需要同步维护。
+原测试控制台 `/Users/mac/Documents/codeSpace/frontend/cardshop-trade-engine-test-console` 已删除且不可恢复，不再作为 dev/test 联调依赖。接口变更同步维护仓库内模拟器、可执行协议示例和集成指引；联调步骤与证据继续记录于 `docs/集成测试.md`。
 
 test188 HTTP 访问入口：`http://apitest.kalaiwang.com/testSuite/console/`。
 
@@ -105,11 +105,11 @@ mvn -pl cardshop-trade-engine-bootstrap -am spring-boot:run
 
 模拟器不进入 `./scripts/package.sh` 生成的主服务包，也不会在打包阶段注入 `base_url`、`app_id`、`product_id`、`account`、`out_order_sn`、`app_secret`、`aesKey`、`notify_url` 等业务参数。打包只生成可执行 jar、运行脚本和配置模板；实际参数在运行阶段通过命令行参数或环境变量传入。
 
-`--app-secret` / `A39_APP_SECRET` 和 `--aes-key` / `A39_AES_KEY` 是 `scenario` / `load` 模式的必填敏感参数。`supplier-mock` 模式不需要商户凭证，可单独启动。真实值只应写入部署机本地 `config/a39-simulator.env`、临时环境变量或密钥系统，不能提交到 Git，也不建议直接写进会进入 shell 历史的命令行。
+`--app-secret` / `A39_APP_SECRET` 是 `scenario` / `load` 模式的必填敏感参数；`--aes-key` / `A39_AES_KEY` 只在启用SM4时必填，不参与签名。`supplier-mock` 模式不需要商户凭证，可单独启动。真实值只应写入部署机本地 `config/a39-simulator.env`、临时环境变量或密钥系统，不能提交到 Git，也不建议直接写进会进入 shell 历史的命令行。
 
 `scenario` / `load` 与 `supplier-mock` 可在同一台机器上并行运行：前者调用交易引擎 V1 接口，后者只监听供应商 HTTP 端口，互不依赖。
 
-`load` 模式只允许在 dev/test 环境使用，必须使用 test188 专用测试商户、测试产品和安全的供应商 mock，避免压到真实供应商或真实商户回调链路。test188 当前 `MINISO` 供应商已在 `cardshop-trade-engine-supplier.yaml` 指向本机 mock：`127.0.0.1:18082/tripartite/coupon/*`，`timeout-ms=10000`；mock 下单接口会**立即**返回 `PROCESSING`，最终结果在 `final-result-delay-ms-min/max`（默认 `1200-9800ms`）窗口内通过查单接口变为 `SUCCESS`/`FAILED`。
+`load` 模式只允许在 dev/test 环境使用，必须使用 test188 专用测试商户、测试产品和安全的供应商 mock，避免压到真实供应商或真实商户回调链路。历史 test188 通用 mock 配置中，`MINISO` 供应商曾在 `cardshop-trade-engine-supplier.yaml` 被指向本机 mock：`127.0.0.1:18082/tripartite/coupon/*`，`timeout-ms=10000`；通用 mock 报文的下单接口会**立即**返回 `PROCESSING`，最终结果在 `final-result-delay-ms-min/max`（默认 `1200-9800ms`）窗口内通过查单接口变为 `SUCCESS`/`FAILED`。
 
 ### 打包与 test188 配置
 
@@ -151,7 +151,7 @@ export CARD_SHOP_TRADE_JAVA_HOME='/opt/java/jdk-21.0.11'
 export A39_APP_SECRET='***'
 export A39_AES_KEY='***'
 
-export A39_BASE_URL='http://apitest.kalaiwang.com'
+export A39_BASE_URL='https://<已确认的测试入口>'
 export A39_APP_ID='A35cecjXS7lZ1W30NMN'
 export A39_PRODUCT_ID='80100022'
 export A39_ACCOUNT='18186222336'
@@ -216,7 +216,7 @@ mvn -f cardshop-trade-engine-simulator/pom.xml exec:java \
 
 ### supplier-mock 供应商 HTTP mock 模式
 
-`supplier-mock` 模式在本机启动供应商 HTTP mock，注册下单/查单四条路径（`/supplier/dispatch`、`/supplier/query` 以及 MINISO 兼容路径 `/tripartite/coupon/batchGrandCoupon`、`/tripartite/coupon/queryGrand`）。该模式**不需要** `app-secret` / `aes-key`，可与 `scenario` / `load` 在同一台机器并行运行。
+`supplier-mock` 模式在本机启动供应商 HTTP mock，注册通用下单/查单与 MINISO 发券/查单/作废路径（`/supplier/dispatch`、`/supplier/query` 以及 MINISO 兼容路径 `/tripartite/coupon/batchGrandCoupon`、`/tripartite/coupon/queryGrand`、`/tripartite/coupon/abandonUserCoupon`）。该模式**不需要** `app-secret` / `aes-key`，可与 `scenario` / `load` 在同一台机器并行运行。
 
 ```bash
 ./bin/run-a39-simulator.sh \
@@ -235,7 +235,9 @@ Nacos / `cardshop-trade-engine-supplier.yaml` 中将 `dispatch-url` / `query-url
 
 `127.0.0.1` 是从**每个 trade-engine 进程所在机器**解析的：mock 必须与发起派单的引擎实例同机，或把 URL 改成 mock 所在主机的内网 IP。pro143/pro140/pro120 多实例共用同一 Nacos 时，只在本机起了 mock 的节点才能通；其余节点会出现连接失败并触发 Outbox 可重试。该模式仅限 dev/test/联调，禁止把生产供应商流量指到 mock。
 
-下单接口立即返回 `PROCESSING`；查单接口在配置的延迟窗口过后返回最终 `SUCCESS`/`FAILED` 结果。
+通用 `order_id/supplier_request_id` 报文保留原有延迟与 `PROCESSING/SUCCESS/FAILED` 行为。MINISO 原生报文使用 `orderNo`（发券另带 `phone` 与 `batchList:[{batchId:数值,number:数值}]`），返回数值 `code=200` 和 `data` 完整券数组；同一订单冻结批次/手机号/数量，重复发券返回原凭据，身份变化拒绝。仅支持单批次、每次1—10张合成券，不模拟真实库存或供应商认证。
+
+仅发券请求可带离线桩头 `X-Mock-Miniso-Scenario: UNKNOWN_AFTER_ISSUE`：第一次响应为 `MOCK_RESULT_UNKNOWN/data=null`，但已保存合成凭据，随后 `queryGrand` 用原 `orderNo` 可查回，重发不再造券。未知订单查单同样返回不明，不能作为明确未发券或退款证据。作废接收新端 `couponCodes` 数组及旧端逗号分隔字符串，逐券返回 `data.succeed/failed`，未知券不能假成功；查单状态为0未使用、3已作废，重复作废幂等。成功券不能替代另一张券的作废证明。该桩不提供银行2104接口，不连接名创，不验证MD5鉴权；固定有效期和随机 `MOCK-MINISO-` 券码仅用于本地测试。
 
 ### 参数与环境变量
 
@@ -244,10 +246,10 @@ Nacos / `cardshop-trade-engine-supplier.yaml` 中将 `dispatch-url` / `query-url
 | 参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `--mode` | `A39_MODE` | `scenario` | 运行模式：`scenario`、`load` 或 `supplier-mock`。 |
-| `--base-url` | `A39_BASE_URL` | `http://apitest.kalaiwang.com` | 请求前缀，不包含接口路径。 |
+| `--base-url` | `A39_BASE_URL` | `http://apitest.kalaiwang.com` | 旧默认值已不可用于V1.2；必须显式指定已确认的HTTPS请求前缀，不包含接口路径。 |
 | `--app-id` | `A39_APP_ID` | `A35cecjXS7lZ1W30NMN` | A39 机构 `app_id`。 |
 | `--app-secret` | `A39_APP_SECRET` | 必填 | A39 机构密钥，必须用 `***` 之外的真实值在本地安全注入。 |
-| `--aes-key` | `A39_AES_KEY` | 必填 | A39 SM3/SM4 密钥，必须用 `***` 之外的真实值在本地安全注入。 |
+| `--aes-key` | `A39_AES_KEY` | SM4启用时必填 | A39 SM4加密密钥（不参与签名），必须用 `***` 之外的真实值在本地安全注入。 |
 | `--product-id` | `A39_PRODUCT_ID` | `1011` | 直充父产品 ID；test188 MINISO 样本当前使用 `80100022`。 |
 | `--account` | `A39_ACCOUNT` | `18186222336` | 充值账号。 |
 | `--num` | `A39_NUM` | `1` | 下单数量。 |
@@ -322,7 +324,7 @@ export CARD_SHOP_TRADE_JAVA_HOME='/opt/java/jdk-21.0.11'
 
 如果 token 阶段报 `getToken failed: code=401, msg=凭证错误`，说明请求已经到达服务端，但 `app_id + app_secret` 在目标环境的 `mc_ext_depart` 中没有匹配到启用商户。优先检查本地 env 是否仍是模板值 `***`、运行脚本是否加载当前包下的 `config/a39-simulator.env`、请求路径是否为 `/v1/cardapi/auth/getToken`，以及服务端目标环境商户是否启用。
 
-如果下单阶段报 `Create response: code=500, msg=商户配置缺失或版本不一致`，说明请求已经通过 token、SM4 解密和 SM3 验签，进入 Redis 受理 Lua 后因为商户或商品配置基线缺失而 fail closed。优先检查目标 Redis 是否存在：
+如果下单阶段报 `Create response: code=500, msg=商户配置缺失或版本不一致`，说明请求已经通过 token、SM4解密和HMAC-SM3验签，进入 Redis 受理 Lua 后因为商户或商品配置基线缺失而 fail closed。优先检查目标 Redis 是否存在：
 
 ```text
 cardshop:trade:recharge:{A39}:merchant:config
@@ -377,3 +379,54 @@ Nacos 会按顺序加载：
 ## 安全要求
 
 不要提交账号、密码、密钥或真实连接串。Nacos、Redis、RabbitMQ、MySQL 和旧系统地址等配置必须通过环境变量、Nacos 或部署密钥注入。提交前确认 `target/`、日志、IDE 文件和本地配置未进入版本库。
+
+## V1.2 签名切换与验证（2026-10-16）
+
+最新协议采用商户级独立32字节signKey及keyId：首次getToken初始化，普通token刷新只更新token，继续返回同一keyId/signKey；专门轮换才生成新版本。完整密钥用于HMAC-SM3，aesKey仅用于SM4，订单不绑定签名密钥。当前为全新项目的开发到测试阶段，不涉及旧业务数据迁移或生产切流。测试环境准备、结构初始化、密钥配置及HTTPS要求见[开发与测试环境部署说明](deploy/STARTUP.md)。
+
+实现已调整为商户级生命周期：密钥版本加密持久化，普通token刷新复用当前版本，专门轮换与撤销通过受控内部端口执行。数据库新增结构见0019，具体约束见详细设计3.1。
+
+原`cardshop-trade-engine-test-console`已删除且不可恢复。本次使用仓库内模拟器与自动化测试验证协议，不依赖该目录。模拟器内`example.v12.crypto.HmacSm3SignUtils`来自对外交付的Java源码包，调用方复制源码即可，只依赖公开的Bouncy Castle，不需要任何`com.cardshop.openapi`依赖。
+
+```bash
+mvn test
+mvn -f cardshop-trade-engine-simulator/pom.xml test
+./scripts/package-a39-simulator.sh
+```
+
+模拟器及对外Java源码示例已改为独立登记商户密钥与可信订单：刷新token保持密钥版本不变，回调按报文keyId选择本商户对应版本，再独立校验订单归属及业务幂等。签名字段、规范化、完整32字节使用和固定向量不变。远端调用仍须使用已确认HTTPS入口，凭证日志脱敏。
+
+新方案按商户维护当前密钥及历史版本，继续加密保存signKey；不要求订单hash、MQ快照或订单表携带keyId。新回调以商户当前版本签名，正常重试保留原签名和keyId；轮换旧版仅用于已签名任务重试，撤销版全部拒绝。密钥、版本状态和部署主密钥属于恢复所需数据；0019创建recharge_v12_merchant_key和recharge_v12_merchant_signing_key，0018中的旧凭证表与订单绑定字段保留但不再读写。
+
+## 名创 MINISO 专属适配
+
+名创四个主动接口现由独立协议客户端实现，按供应商PDF和旧卡管使用大写MD5请求鉴权，不改变调用方V1.2 HMAC-SM3协议。真实适配默认关闭；配置、0020/0021结构变更、冻结批次、凭据事务与核销回调恢复见 [启动说明](deploy/STARTUP.md#名创专属协议本地验证与受控启用) 和 [名创适配设计](docs/superpowers/specs/2026-10-17-miniso-legacy-request-auth-design.md)。本地测试通过不能替代真实名创沙箱验收。
+
+
+名创核销入站按旧卡管独立key2协议保留唯一 `POST /api/common/mcNotify`。共库桥接部署目标仍是旧测试入口：旧端提交共享inbox后确认，由旧路由Job投递新事件或提交旧核销事实，新单再由 `minisoWriteOffProcessJob` 恢复；新引擎公开接收不必开启。各接收/处理开关默认关闭，永久资金保护独立生效。详见 [核销入口与恢复](deploy/STARTUP.md#名创核销回调入口与恢复) 及 [详细设计](docs/superpowers/specs/2026-10-17-miniso-writeoff-callback-design.md)。离线可运行 `python3 scripts/miniso-writeoff-example.py` 校验测试MD5/HMAC-SM3向量，需Python运行时支持SM3。
+
+### MINISO 共库桥接协议与发布门禁（2026-10-22）
+
+本地代码及离线合同已实现，尚未发布或启用 BRIDGE。新端完整回归815项（789通过、26项既有条件跳过），模拟器83项及Python回环HTTP测试5项通过；旧端完整回归784项仍有2失败、45错误、10跳过，是发布阻断。325项桥接相关回归通过不能替代旧端全量通过。证据、候选JAR校验和、0023迁移checksum、待核实现场项及授权范围统一见 [集成测试 Task19记录](docs/集成测试.md#miniso-bridge-task19-local-20261022)。已删除的旧测试前端不在交付中。
+
+离线自检不发送网络请求，需支持SM3的Python（本机可使用Codex现有捆绑Python，将其bin目录放在本次命令的PATH前部）：
+
+```bash
+python3 scripts/miniso-writeoff-example.py
+python3 -m unittest discover -s scripts/tests -p 'test_miniso_writeoff_example.py'
+```
+
+仅在自行启动的本机隔离旧服务上、用环境变量 `MINISO_CALLBACK_KEY2` 注入本地测试密钥后执行；以下各场景仅验证预置状态，不修改服务开关，也不是test188发布命令：
+
+```bash
+python3 scripts/miniso-writeoff-example.py --url http://127.0.0.1:9191/api/common/mcNotify --scenario same-time
+python3 scripts/miniso-writeoff-example.py --url http://127.0.0.1:9191/api/common/mcNotify --scenario conflict
+# 必须预先处于BRIDGE且暂停接收；应返回HTTP503，禁止回退LEGACY。
+python3 scripts/miniso-writeoff-example.py --url http://127.0.0.1:9191/api/common/mcNotify --scenario paused
+```
+
+三个场景使用同一虚构券及固定首次时间。同券同时间即使重签也属于同一事件；异时请求应HTTP200/数值code500，首次证据不变。HTTP200/数值code200只表示已提交接收，脚本输出 `accepted_only`，不表示核销、资金、商户通知或银行处理完成。脚本只允许显式回环主机及旧唯一路径，关闭代理和重定向，不输出正文、券码、密钥或外部字符串code。
+
+接收成功后需另行核对可信归属及后台结果：新单inbox为 `TRANSFERRED_NEW`，新事件从version0开始恢复，不创建旧批次或旧AES任务；旧单为 `LEGACY_APPLIED`，只推进目标券并按原配置冻结旧AES通知，`DELIVERED_HTTP`也仅代表HTTP成功。未知归属 `RETRY`，冲突/耗尽 `MANUAL_REQUIRED`，不可默认转旧。迟到核销不得撤销已提交的释放授权；可能已发券但无凭据则按原单查证，仍不明转人工且不退款。
+
+发布前必须取得具体test188授权并逐项解除交接记录中的阻断：全部写入者和实例清单、历史无授权终态盘点、主连接/schema/迁移核验、三个Job实际扫描、唯一URL/TLS/接入身份和供应商重试证据。停收保留503，回滚保留inbox/event/task/guard/授权，退回不识别合同的旧JAR前先停相关资金写入并登记未完成事项。pro140、全租户回调切换、真实名创请求及历史补通知均不在本轮授权内；银行2104 SDK TLS及通知验收独立。

@@ -15,6 +15,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -30,6 +33,501 @@ import org.junit.jupiter.api.Test;
 class RechargeOutboxWorkerServiceTest {
 
     private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-07-08T03:20:00Z"), ZoneOffset.UTC);
+
+    @ParameterizedTest
+    @EnumSource(value = OutboxEventType.class, names = {"BALANCE_DELTA_FLUSH", "BALANCE_RELEASE", "CACHE_REPAIR"})
+    void minisoAuthorizationDoesNotMakeUnrelatedEventTypesFulfillmentTasks(OutboxEventType type) {
+        var orders = new FakeFulfillmentOrderPort(minisoOrder(6, true, "FAILED"));
+        orders.authorization = minisoAuthorization();
+        var outbox = new FakeOutboxPort(outbox(type));
+        var release = new IdempotentBalanceReleasePort();
+        var notifications = new FakeNotifyTaskPort();
+        var service = minisoWorker(outbox, orders,
+                new FakeSupplierGatewayPort(SupplierGatewayResponse.success("unused", "200", "", "{}")),
+                release, notifications, new FakeBalanceDeltaOutboxPort(), true);
+
+        assertThat(service.processDue(1, 0, 10, "worker", List.of(type), 1).failed()).isEqualTo(1);
+        assertThat(outbox.successes).isEmpty();
+        assertThat(release.balanceIncrease).isZero();
+        assertThat(orders.completedReleaseDeltas).isEmpty();
+        assertThat(notifications.createdTasks).isEmpty();
+    }
+
+    @Test
+    void authorizationCommittedAfterOrderSnapshotStillCreatesCancelledNotificationNotFailure() {
+        var orders = new FakeFulfillmentOrderPort(minisoOrder(12, true, "SUCCESS"));
+        orders.onAuthorizationRead = () -> {
+            orders.authorization = minisoAuthorization();
+            orders.ordersById.put("ORDER-1", minisoOrder(12, true, "CANCELLED"));
+        };
+        var outbox = new FakeOutboxPort(outbox(OutboxEventType.SUPPLIER_QUERY));
+        var notifications = new FakeNotifyTaskPort();
+        var service = minisoWorker(outbox, orders,
+                new FakeSupplierGatewayPort(SupplierGatewayResponse.success("unused", "200", "", "{}")),
+                new IdempotentBalanceReleasePort(), notifications, new FakeBalanceDeltaOutboxPort(), true);
+
+        assertThat(service.processDue(1, 0, 10, "worker", List.of(OutboxEventType.SUPPLIER_QUERY), 1).succeeded()).isEqualTo(1);
+        assertThat(notifications.createdTasks).singleElement().satisfies(task -> {
+            assertThat(task.bizStatus()).isEqualTo("CANCELLED");
+            assertThat(task.payload()).containsEntry("invalidTime", CLOCK.instant().minusSeconds(120).toString());
+        });
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OutboxEventType.class,
+            names = {"SUPPLIER_DISPATCH", "SUPPLIER_QUERY", "INVALID_ORDER"})
+    void authorizedMinisoReleaseSurvivesLateRedemptionAndNotificationFailure(OutboxEventType type) {
+        for (boolean cancelled : List.of(true, false)) {
+            var orders = new FakeFulfillmentOrderPort(minisoOrder(cancelled ? 12 : 6, true,
+                    cancelled ? "CANCELLED" : "FAILED"));
+            orders.authorization = minisoAuthorization();
+            var outbox = new FakeOutboxPort(outbox(type));
+            var release = new IdempotentBalanceReleasePort();
+            var notifications = new FakeNotifyTaskPort();
+            notifications.failuresRemaining = 1;
+            var gateway = new FakeSupplierGatewayPort(SupplierGatewayResponse.success("unused", "200", "", "{}"));
+            var deltas = new FakeBalanceDeltaOutboxPort();
+            var service = minisoWorker(outbox, orders, gateway, release, notifications, deltas, true);
+
+            assertThat(service.processDue(1, 0, 10, "worker", List.of(type), 1).failed()).isEqualTo(1);
+            assertThat(release.balanceIncrease).isEqualTo(137);
+            assertThat(release.firstCommand.releaseEventId()).isEqualTo("event-A");
+            assertThat(release.firstCommand.orgCode()).isEqualTo("A36");
+            assertThat(release.firstCommand.orderId()).isEqualTo("ORDER-1");
+            assertThat(release.firstCommand.outOrderSn()).isEqualTo("OUT-1");
+            assertThat(release.firstCommand.releaseType()).isEqualTo("RELEASE");
+            assertThat(orders.completedReleaseDeltas).containsOnlyKeys("balance-flush-release-ORDER-1");
+            assertThat(outbox.successes).isEmpty();
+            assertThat(outbox.manualRequired).isEmpty();
+
+            assertThat(service.processDue(1, 0, 10, "worker", List.of(type), 1).succeeded()).isEqualTo(1);
+            assertThat(release.balanceIncrease).isEqualTo(137);
+            assertThat(orders.completedReleaseDeltas.get("balance-flush-release-ORDER-1"))
+                    .isEqualTo(new BalanceDeltaFlushOutboxCommand("A36", "ORDER-1", "OUT-1", 137, "RELEASE", ""));
+            assertThat(orders.authorization).isEqualTo(minisoAuthorization());
+            assertThat(orders.findByOrderId("ORDER-1").orElseThrow().balanceReserved()).isFalse();
+            assertThat(notifications.createdTasks).singleElement().satisfies(task -> {
+                assertThat(task.bizStatus()).isEqualTo(cancelled ? "CANCELLED" : "6");
+                if (cancelled) assertThat(task.payload()).containsEntry("invalidTime", CLOCK.instant().minusSeconds(120).toString());
+            });
+            assertThat(outbox.successes).containsExactly("dispatch-ORDER-1");
+            assertThat(gateway.dispatchRequests).isEmpty();
+            assertThat(gateway.queryRequests).isEmpty();
+            assertThat(gateway.invalidRequests).isEmpty();
+            assertThat(deltas.commands).isEmpty();
+            assertThat(orders.balanceReleasedOrderIds).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OutboxEventType.class,
+            names = {"SUPPLIER_DISPATCH", "SUPPLIER_QUERY", "INVALID_ORDER"})
+    void minisoTerminalWithoutAuthorizationCannotReleaseOrSilentlyComplete(OutboxEventType type) {
+        for (boolean reserved : List.of(true, false)) {
+            for (boolean cancelled : List.of(true, false)) {
+                var orders = new FakeFulfillmentOrderPort(minisoOrder(cancelled ? 12 : 6, reserved,
+                        cancelled ? "CANCELLED" : "FAILED"));
+                var outbox = new FakeOutboxPort(outbox(type));
+                var release = new IdempotentBalanceReleasePort();
+                var notifications = new FakeNotifyTaskPort();
+                var service = minisoWorker(outbox, orders,
+                        new FakeSupplierGatewayPort(SupplierGatewayResponse.success("unused", "200", "", "{}")),
+                        release, notifications, new FakeBalanceDeltaOutboxPort(), false);
+
+                assertThat(service.processDue(1, 0, 10, "worker", List.of(type), 1).failed()).isEqualTo(1);
+                assertThat(outbox.successes).isEmpty();
+                assertThat(outbox.manualRequired).hasSize(1);
+                assertThat(release.balanceIncrease).isZero();
+                assertThat(orders.completedReleaseDeltas).isEmpty();
+                assertThat(orders.authorization).isNull();
+                assertThat(notifications.createdTasks).isEmpty();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OutboxEventType.class,
+            names = {"SUPPLIER_DISPATCH", "SUPPLIER_QUERY", "INVALID_ORDER"})
+    void minisoNewTerminalUsesAtomicAuthorizationAndRecoversEveryFailureWindow(OutboxEventType type) {
+        // 端口故障只模拟其合同；真实MySQL事务及Redis Lua断点由Task17验证（详细设计9.8）。
+        for (String fault : List.of("before-authorization", "after-authorization", "redis-unavailable",
+                "redis-response-lost", "completion", "outbox-success")) {
+            var orders = new FakeFulfillmentOrderPort(minisoOrder(type == OutboxEventType.INVALID_ORDER ? 12
+                    : type == OutboxEventType.SUPPLIER_QUERY ? 13 : 2, true, ""));
+            orders.authorizationFault = fault;
+            orders.completionFailures = fault.equals("completion") ? 1 : 0;
+            var outbox = new FakeOutboxPort(outbox(type));
+            outbox.successFailures = fault.equals("outbox-success") ? 1 : 0;
+            var release = new IdempotentBalanceReleasePort();
+            release.fault = fault;
+            var response = (type == OutboxEventType.INVALID_ORDER
+                    ? SupplierGatewayResponse.success("ORDER-1", "200", "ok", "{}")
+                    : SupplierGatewayResponse.failed("ORDER-1", "UNVERIFIED", "failed with void receipt", "{}"))
+                    .withMinisoReceipt(new MinisoFulfillmentReceipt("ORDER-1", "A36", 123, "TEST-C1",
+                            "13800138000", "2026-07-01 00:00:00", "2026-12-01 00:00:00", 3));
+            var gateway = new FakeSupplierGatewayPort(response);
+            var service = minisoWorker(outbox, orders, gateway, release, new FakeNotifyTaskPort(),
+                    new FakeBalanceDeltaOutboxPort(), false);
+
+            assertThat(service.processDue(1, 0, 10, "worker", List.of(type), 1).failed()).isEqualTo(1);
+            assertThat(outbox.successes).isEmpty();
+            if (fault.equals("before-authorization")) {
+                assertThat(orders.authorization).isNull();
+                assertThat(release.balanceIncrease).isZero();
+                assertThat(orders.completedReleaseDeltas).isEmpty();
+            } else {
+                assertThat(orders.authorization.sourceEventId()).isEqualTo("dispatch-ORDER-1");
+                assertThat(orders.authorization.amount()).isEqualTo(137);
+            }
+            // 授权已提交的恢复中加入迟到核销；授权前故障则仍允许本次首次裁决。
+            service = minisoWorker(outbox, orders, gateway, release, new FakeNotifyTaskPort(),
+                    new FakeBalanceDeltaOutboxPort(), orders.authorization != null);
+            assertThat(service.processDue(1, 0, 10, "worker", List.of(type), 1).succeeded()).isEqualTo(1);
+            String sourceEventId = "dispatch-ORDER-1";
+            if (type == OutboxEventType.SUPPLIER_DISPATCH && fault.equals("before-authorization")) {
+                // 没有提交许可但已有调用流水，只能交接查单，不能重派；查单以自己的事件首次授权。
+                assertThat(orders.authorization).isNull();
+                assertThat(release.balanceIncrease).isZero();
+                var queryEvent = new RechargeOutboxEvent("query-ORDER-1", OutboxEventType.SUPPLIER_QUERY,
+                        "A36", "ORDER-1", "OUT-1", "{}", 0, 10, 0, LocalDateTime.now(CLOCK), "");
+                service = minisoWorker(new FakeOutboxPort(queryEvent), orders, gateway, release,
+                        new FakeNotifyTaskPort(), new FakeBalanceDeltaOutboxPort(), false);
+                assertThat(service.processDue(1, 0, 10, "worker", List.of(queryEvent.eventType()), 1).succeeded()).isEqualTo(1);
+                sourceEventId = "query-ORDER-1";
+            }
+            assertThat(release.balanceIncrease).isEqualTo(137);
+            assertThat(orders.completedReleaseDeltas).hasSize(1);
+            assertThat(orders.authorization.amount()).isEqualTo(137);
+            assertThat(orders.authorization.sourceEventId()).isEqualTo(sourceEventId);
+            assertThat(orders.findByOrderId("ORDER-1").orElseThrow().balanceReserved()).isFalse();
+            assertThat(outbox.manualRequired).isEmpty();
+        }
+    }
+
+    @Test
+    void unprovenMinisoDispatchFailureQueriesOriginalOrderAndUnknownQueriesNeverAuthorizeEvenAtExhaustion() {
+        for (SupplierGatewayResponse unknown : java.util.Arrays.asList(null,
+                SupplierGatewayResponse.retryableFailed("ORDER-1", "UNKNOWN", "null body", "null"),
+                SupplierGatewayResponse.retryableFailed("ORDER-1", "UNKNOWN", "empty data", "{\"data\":[]}"),
+                SupplierGatewayResponse.retryableFailed("ORDER-1", "NETWORK", "network failed", ""),
+                SupplierGatewayResponse.failed("ORDER-1", "UNVERIFIED", "unverified failure", "{}"))) {
+            var orders = new FakeFulfillmentOrderPort(minisoOrder(2, true, ""));
+            var outbox = new FakeOutboxPort(outbox(OutboxEventType.SUPPLIER_DISPATCH));
+            var gateway = new FakeSupplierGatewayPort(
+                    SupplierGatewayResponse.failed("ORDER-1", "UNVERIFIED", "not proof of no issuance", "{}"), unknown);
+            var queries = new FakeSupplierQueryOutboxPort();
+            var release = new IdempotentBalanceReleasePort();
+            var notifications = new FakeNotifyTaskPort();
+            var service = new RechargeOutboxWorkerService(outbox, orders, gateway, queries, new FakeFrequencyPort(true),
+                    new FakeBalanceDeltaOutboxPort(), release, notifications, new FixedNotifyPayloadSigner(), CLOCK, settings());
+
+            assertThat(service.processDue(1, 0, 10, "worker").succeeded()).isEqualTo(1);
+            assertThat(queries.commands).singleElement().satisfies(query -> assertThat(query.orderId()).isEqualTo("ORDER-1"));
+            assertThat(orders.statusUpdates).noneMatch(update -> update.dispatchStatus() == FulfillmentDispatchStatus.FAILED);
+
+            orders.ordersById.put("ORDER-1", minisoOrder(13, true, "SUPPLIER_ACCEPTED"));
+            for (var event : List.of(outbox(OutboxEventType.SUPPLIER_QUERY), lastRetryOutbox(OutboxEventType.SUPPLIER_QUERY))) {
+                var queryOutbox = new FakeOutboxPort(event);
+                var queryWorker = minisoWorker(queryOutbox, orders, gateway, release, notifications,
+                        new FakeBalanceDeltaOutboxPort(), false);
+                assertThat(queryWorker.processDue(1, 0, 10, "worker", List.of(event.eventType()), 1).failed()).isEqualTo(1);
+                assertThat(queryOutbox.successes).isEmpty();
+                assertThat(queryOutbox.manualRequired).hasSize(event.nextFailureReachesMaxRetry() ? 1 : 0);
+            }
+            assertThat(gateway.queryRequests).allSatisfy(request -> assertThat(request.orderId()).isEqualTo("ORDER-1"));
+            assertThat(orders.authorization).isNull();
+            assertThat(orders.completedReleaseDeltas).isEmpty();
+            assertThat(release.balanceIncrease).isZero();
+            assertThat(notifications.createdTasks).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unknown", "gateway-exception", "audit-update-failure"})
+    void unknownMinisoInvalidationAuditsAttemptAndRecoversWithoutOrdinaryQueryOrRepeatedRefund(String failure) {
+        var orders = new FakeFulfillmentOrderPort(minisoOrder(12, true, "SUCCESS"));
+        orders.flowUpdateFailures = failure.equals("audit-update-failure") ? 1 : 0;
+        var outbox = new FakeOutboxPort(outbox(OutboxEventType.INVALID_ORDER));
+        var gateway = failure.equals("gateway-exception")
+                ? FakeSupplierGatewayPort.throwing(new IllegalStateException("supplier response lost"))
+                : new FakeSupplierGatewayPort(SupplierGatewayResponse.retryableFailed(
+                        "ORDER-1", "MINISO_RESULT_UNKNOWN", "timeout or incomplete acknowledgment", "{\"code\":200}"));
+        var release = new IdempotentBalanceReleasePort();
+        var notifications = new FakeNotifyTaskPort();
+        var worker = minisoWorker(outbox, orders, gateway, release, notifications, new FakeBalanceDeltaOutboxPort(), false);
+
+        assertThat(worker.processDue(1, 0, 10, "worker", List.of(OutboxEventType.INVALID_ORDER), 1).failed()).isEqualTo(1);
+        assertThat(gateway.queryRequests).isEmpty();
+        assertThat(gateway.invalidRequests).singleElement().satisfies(request -> assertThat(request.queryOnly()).isFalse());
+        assertThat(orders.flowStarts).singleElement().satisfies(flow -> assertThat(flow.requestPayload())
+                .containsEntry("supplier_request_id", "dispatch-ORDER-1").containsEntry("operation", "INVALID_ORDER"));
+        if (failure.equals("unknown")) {
+            assertThat(orders.flowUpdates).singleElement().satisfies(flow -> assertThat(flow.rawResponse()).isEqualTo("{\"code\":200}"));
+        } else {
+            assertThat(orders.flowUpdates).isEmpty();
+        }
+        assertThat(orders.authorization).isNull();
+        assertThat(release.balanceIncrease).isZero();
+        assertThat(notifications.createdTasks).isEmpty();
+
+        // 新Worker、相同原任务且retryCount未变，覆盖尝试已落库而任务计数尚未更新的崩溃窗口。
+        var voidReceipt = new MinisoFulfillmentReceipt("ORDER-1", "A36", 123, "TEST-C1", "13800138000",
+                "2026-07-01 00:00:00", "2026-12-01 00:00:00", 3);
+        var recovery = new FakeSupplierGatewayPort(SupplierGatewayResponse.success("ORDER-1", "200", "void", "{}")
+                .withMinisoReceipt(voidReceipt));
+        worker = minisoWorker(outbox, orders, recovery, release, notifications, new FakeBalanceDeltaOutboxPort(), false);
+        assertThat(worker.processDue(1, 0, 10, "worker", List.of(OutboxEventType.INVALID_ORDER), 1).succeeded()).isEqualTo(1);
+        assertThat(recovery.invalidRequests).singleElement().satisfies(request -> assertThat(request.queryOnly()).isTrue());
+        assertThat(recovery.queryRequests).isEmpty();
+        assertThat(orders.flowStarts.getLast().requestPayload()).containsEntry("operation", "INVALID_QUERY");
+        assertThat(orders.findByOrderId("ORDER-1").orElseThrow().orderStatus()).isEqualTo(12);
+        assertThat(release.balanceIncrease).isEqualTo(137);
+        assertThat(orders.completedReleaseDeltas).hasSize(1);
+        assertThat(notifications.createdTasks).hasSize(1);
+        assertThat(worker.processDue(1, 0, 10, "worker", List.of(OutboxEventType.INVALID_ORDER), 1).succeeded()).isEqualTo(1);
+        assertThat(recovery.invalidRequests).hasSize(1);
+        assertThat(release.balanceIncrease).isEqualTo(137);
+        assertThat(notifications.createdTasks).hasSize(1);
+    }
+
+    @Test
+    void invalidationWithoutMinisoReceiptQueriesOriginalOrderAndRetainsItsRecoveryTask() {
+        for (int status : List.of(2, 12)) {
+            for (String raw : List.of("null", "{\"code\":200,\"data\":[]}", "network-unavailable")) {
+                var orders = new FakeFulfillmentOrderPort(minisoOrder(status, true, ""));
+                var outbox = new FakeOutboxPort(lastRetryOutbox(OutboxEventType.INVALID_ORDER));
+                var unknown = SupplierGatewayResponse.retryableFailed("ORDER-1", "UNKNOWN", "unconfirmed", raw);
+                var gateway = new FakeSupplierGatewayPort(unknown);
+                var release = new IdempotentBalanceReleasePort();
+                var notifications = new FakeNotifyTaskPort();
+                // 真实保护器在本地缺凭据时返回归属冲突，Worker仍只能查单补证据，不能绕过门禁作废/退款。
+                var service = new RechargeOutboxWorkerService(outbox, orders, gateway, new FakeSupplierQueryOutboxPort(),
+                        new FakeFrequencyPort(true), new FakeBalanceDeltaOutboxPort(), release, notifications,
+                        new FixedNotifyPayloadSigner(), RechargeDispatchTimerPort.noop(), CLOCK, settings(),
+                        () -> new MinisoWriteOffProtection() {
+                            public boolean blockInvalidation(String eventId, String orderId) {
+                                throw new MinisoWriteOffException(MinisoWriteOffException.Reason.OWNERSHIP_CONFLICT);
+                            }
+                            public void assertVoidAllowed(String orderId) { }
+                        });
+
+                assertThat(service.processDue(1, 0, 10, "worker", List.of(OutboxEventType.INVALID_ORDER), 1).failed()).isEqualTo(1);
+                assertThat(gateway.queryRequests).singleElement().satisfies(query -> assertThat(query.orderId()).isEqualTo("ORDER-1"));
+                assertThat(outbox.successes).isEmpty();
+                assertThat(outbox.manualRequired).hasSize(1);
+                assertThat(orders.authorization).isNull();
+                assertThat(orders.completedReleaseDeltas).isEmpty();
+                assertThat(release.balanceIncrease).isZero();
+                assertThat(notifications.createdTasks).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void invalidationCanRecoverMissingMinisoReceiptButQueryConfirmationAloneDoesNotRelease() {
+        var orders = new FakeFulfillmentOrderPort(minisoOrder(12, true, "SUCCESS"));
+        var outbox = new FakeOutboxPort(outbox(OutboxEventType.INVALID_ORDER));
+        var receipt = new MinisoFulfillmentReceipt("ORDER-1", "A36", 123, "TEST-C1", "13800138000",
+                "2026-07-01 00:00:00", "2026-12-01 00:00:00", 0);
+        var gateway = new FakeSupplierGatewayPort(SupplierGatewayResponse.retryableFailed("ORDER-1", "UNKNOWN", "no receipt", ""),
+                SupplierGatewayResponse.success("ORDER-1", "200", "ok", "{}").withMinisoReceipt(receipt));
+        var release = new IdempotentBalanceReleasePort();
+        var notifications = new FakeNotifyTaskPort();
+        // 与真实保护器一致：本地缺凭据先报归属未确认，不能先尝试作废再用普通查单兜底。
+        var service = new RechargeOutboxWorkerService(outbox, orders, gateway, new FakeSupplierQueryOutboxPort(),
+                new FakeFrequencyPort(true), new FakeBalanceDeltaOutboxPort(), release, notifications,
+                new FixedNotifyPayloadSigner(), RechargeDispatchTimerPort.noop(), CLOCK, settings(),
+                () -> new MinisoWriteOffProtection() {
+                    public boolean blockInvalidation(String eventId, String orderId) {
+                        throw new MinisoWriteOffException(MinisoWriteOffException.Reason.OWNERSHIP_CONFLICT);
+                    }
+                    public void assertVoidAllowed(String orderId) { }
+                });
+
+        assertThat(service.processDue(1, 0, 10, "worker", List.of(OutboxEventType.INVALID_ORDER), 1).failed()).isEqualTo(1);
+        assertThat(orders.statusUpdates.getLast().minisoReceipt()).isEqualTo(receipt);
+        assertThat(orders.authorization).isNull();
+        assertThat(release.balanceIncrease).isZero();
+        assertThat(notifications.createdTasks).isEmpty();
+        assertThat(outbox.successes).isEmpty();
+        assertThat(gateway.invalidRequests).isEmpty();
+        assertThat(orders.hasSupplierInvalidationAttempt("ORDER-1", "dispatch-ORDER-1")).isFalse();
+
+        var voidReceipt = new MinisoFulfillmentReceipt(receipt.orderId(), receipt.orgCode(), receipt.batchId(),
+                receipt.couponCode(), receipt.phone(), receipt.beginTime(), receipt.endTime(), 3);
+        service = minisoWorker(outbox, orders, new FakeSupplierGatewayPort(
+                SupplierGatewayResponse.success("ORDER-1", "200", "void confirmed", "{}").withMinisoReceipt(voidReceipt)),
+                release, notifications, new FakeBalanceDeltaOutboxPort(), false);
+        assertThat(service.processDue(1, 0, 10, "worker", List.of(OutboxEventType.INVALID_ORDER), 1).succeeded()).isEqualTo(1);
+        assertThat(release.balanceIncrease).isEqualTo(137);
+        assertThat(orders.completedReleaseDeltas).hasSize(1);
+        assertThat(notifications.createdTasks).singleElement().satisfies(task -> assertThat(task.bizStatus()).isEqualTo("CANCELLED"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OutboxEventType.class,
+            names = {"SUPPLIER_DISPATCH", "SUPPLIER_QUERY", "INVALID_ORDER"})
+    void completedMinisoAuthorizationVerifiesCompletionWithoutDependingOnRedisAgain(OutboxEventType type) {
+        var orders = new FakeFulfillmentOrderPort(minisoOrder(6, false, "FAILED"));
+        orders.authorization = minisoAuthorization();
+        orders.completedReleaseDeltas.put("balance-flush-release-ORDER-1",
+                new BalanceDeltaFlushOutboxCommand("A36", "ORDER-1", "OUT-1", 137, "RELEASE", ""));
+        orders.completionFailures = 1;
+        var outbox = new FakeOutboxPort(outbox(type));
+        var release = new FakeBalanceReleasePort(BalanceReservationReleaseResult.failed("DOWN", "unavailable"));
+        var notifications = new FakeNotifyTaskPort();
+        var service = minisoWorker(outbox, orders,
+                new FakeSupplierGatewayPort(SupplierGatewayResponse.success("unused", "200", "", "{}")),
+                release, notifications, new FakeBalanceDeltaOutboxPort(), true);
+
+        assertThat(service.processDue(1, 0, 10, "worker", List.of(type), 1).failed()).isEqualTo(1);
+        assertThat(outbox.successes).isEmpty();
+        assertThat(notifications.createdTasks).isEmpty();
+        assertThat(service.processDue(1, 0, 10, "worker", List.of(type), 1).succeeded()).isEqualTo(1);
+        assertThat(release.commands).isEmpty();
+        assertThat(orders.completedReleaseDeltas).hasSize(1);
+        assertThat(orders.authorization).isEqualTo(minisoAuthorization());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OutboxEventType.class,
+            names = {"SUPPLIER_DISPATCH", "SUPPLIER_QUERY", "INVALID_ORDER"})
+    void minisoTerminalReliesOnPersistentEvidenceAndNeverInventsReleaseForUnreservedOrder(OutboxEventType type) {
+        for (boolean reserved : List.of(true, false)) {
+            var orders = new FakeFulfillmentOrderPort(minisoOrder(type == OutboxEventType.INVALID_ORDER ? 12
+                    : type == OutboxEventType.SUPPLIER_QUERY ? 13 : 2, reserved, ""));
+            orders.hasTrustedVoidReceipt = true;
+            var outbox = new FakeOutboxPort(outbox(type));
+            var response = type == OutboxEventType.INVALID_ORDER
+                    ? SupplierGatewayResponse.success("ORDER-1", "200", "ok", "{}")
+                    : SupplierGatewayResponse.failed("ORDER-1", "UNVERIFIED", "failed", "{}");
+            var release = new IdempotentBalanceReleasePort();
+            var service = minisoWorker(outbox, orders, new FakeSupplierGatewayPort(response), release,
+                    new FakeNotifyTaskPort(), new FakeBalanceDeltaOutboxPort(), false);
+
+            assertThat(service.processDue(1, 0, 10, "worker", List.of(type), 1).succeeded()).isEqualTo(1);
+            assertThat(release.balanceIncrease).isEqualTo(reserved ? 137 : 0);
+            assertThat(orders.completedReleaseDeltas).hasSize(reserved ? 1 : 0);
+            assertThat(orders.authorization != null).isEqualTo(reserved);
+            assertThat(orders.statusUpdates.getLast().dispatchStatus()).isEqualTo(type == OutboxEventType.INVALID_ORDER
+                    ? FulfillmentDispatchStatus.CANCELLED : FulfillmentDispatchStatus.FAILED);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OutboxEventType.class,
+            names = {"SUPPLIER_DISPATCH", "SUPPLIER_QUERY", "INVALID_ORDER"})
+    void unreservedMinisoTerminalRecoversNotificationAndTaskCompletionWithoutFunds(OutboxEventType type) {
+        for (boolean notificationFailure : List.of(true, false)) {
+            var orders = new FakeFulfillmentOrderPort(minisoOrder(type == OutboxEventType.INVALID_ORDER ? 12
+                    : type == OutboxEventType.SUPPLIER_QUERY ? 13 : 2, false, ""));
+            orders.hasTrustedVoidReceipt = true;
+            var outbox = new FakeOutboxPort(outbox(type));
+            outbox.successFailures = notificationFailure ? 0 : 1;
+            var notifications = new FakeNotifyTaskPort();
+            notifications.failuresRemaining = notificationFailure ? 1 : 0;
+            var response = type == OutboxEventType.INVALID_ORDER
+                    ? SupplierGatewayResponse.success("ORDER-1", "200", "void", "{}")
+                    : SupplierGatewayResponse.failed("ORDER-1", "UNVERIFIED", "failed", "{}");
+            var gateway = new FakeSupplierGatewayPort(response);
+            var release = new FakeBalanceReleasePort(BalanceReservationReleaseResult.failed("DOWN", "must not release"));
+            var deltas = new FakeBalanceDeltaOutboxPort();
+            var worker = minisoWorker(outbox, orders, gateway, release, notifications, deltas, false);
+
+            assertThat(worker.processDue(1, 0, 10, "first", List.of(type), 1).failed()).isEqualTo(1);
+            var terminal = orders.findByOrderId("ORDER-1").orElseThrow();
+            assertThat(terminal.dispatchStatus()).isEqualTo(type == OutboxEventType.INVALID_ORDER ? "CANCELLED" : "FAILED");
+            assertThat(orders.authorization).isNull();
+            // 重建Worker并加入迟到核销；已提交无需释放裁决只恢复通知，不重新裁决。参见详细设计9.8。
+            worker = minisoWorker(outbox, orders, gateway, release, notifications, deltas, true);
+            assertThat(worker.processDue(1, 0, 10, "restarted", List.of(type), 1).succeeded()).isEqualTo(1);
+            assertThat(notifications.createdTasks).singleElement().satisfies(task -> {
+                assertThat(task.bizStatus()).isEqualTo(type == OutboxEventType.INVALID_ORDER ? "CANCELLED" : "6");
+                if (type == OutboxEventType.INVALID_ORDER) {
+                    assertThat(task.payload()).containsEntry("invalidTime", terminal.invalidTime().toString());
+                }
+            });
+            assertThat(outbox.manualRequired).isEmpty();
+            assertThat(outbox.successes).containsExactly("dispatch-ORDER-1");
+            assertThat(release.commands).isEmpty();
+            assertThat(deltas.commands).isEmpty();
+            assertThat(orders.completedReleaseDeltas).isEmpty();
+            assertThat(gateway.dispatchRequests.size() + gateway.queryRequests.size() + gateway.invalidRequests.size())
+                    .isEqualTo(1);
+        }
+    }
+
+    private static RechargeFulfillmentOrder minisoOrder(int status, boolean reserved, String dispatchStatus) {
+        return new RechargeFulfillmentOrder("ORDER-1", "OUT-1", "A36", "13800138000", "P", "SKU", "MINISO",
+                137, "https://merchant.example/notify", status, "DB_PERSISTED", "PASSED", true, reserved,
+                dispatchStatus, dispatchStatus.equals("CANCELLED") ? CLOCK.instant().minusSeconds(120) : null);
+    }
+
+    private static MinisoBalanceReleaseAuthorization minisoAuthorization() {
+        return new MinisoBalanceReleaseAuthorization("ORDER-1", "A36", "OUT-1", "event-A", 137,
+                CLOCK.instant().minusSeconds(120));
+    }
+
+    private static RechargeOutboxWorkerService minisoWorker(FakeOutboxPort outbox, FakeFulfillmentOrderPort orders,
+            RechargeSupplierGatewayPort gateway, BalanceReservationReleasePort release, RechargeNotifyTaskPort notifications,
+            BalanceDeltaFlushOutboxPort deltas, boolean redeemed) {
+        return new RechargeOutboxWorkerService(outbox, orders, gateway, new FakeSupplierQueryOutboxPort(),
+                new FakeFrequencyPort(true), deltas, release, notifications, new FixedNotifyPayloadSigner(),
+                RechargeDispatchTimerPort.noop(), CLOCK, settings(), () -> new MinisoWriteOffProtection() {
+                    public boolean blockInvalidation(String eventId, String orderId) { return redeemed; }
+                    public void assertVoidAllowed(String orderId) { }
+                });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = OutboxEventType.class, names = {"SUPPLIER_DISPATCH", "SUPPLIER_QUERY"})
+    void failedConsumptionConfirmationRetriesSuccessfulOrderWithoutCallingSupplierAgain(OutboxEventType type) {
+        var outboxes = new FakeOutboxPort(outbox(type));
+        var orders = type == OutboxEventType.SUPPLIER_DISPATCH
+                ? new SequencedFulfillmentOrderPort(dispatchableOrder(), dispatchableOrder(), successfulOrder(), successfulOrder())
+                : new SequencedFulfillmentOrderPort(supplierAcceptedOrder(), successfulOrder());
+        var gateway = new FakeSupplierGatewayPort(SupplierGatewayResponse.success("SUP-1", "200", "ok", "{}"));
+        var notifications = new FakeNotifyTaskPort();
+        var attempts = new AtomicInteger();
+        var funds = new BalanceReservationReleasePort() {
+            public BalanceReservationReleaseResult release(BalanceReservationReleaseCommand command) {
+                throw new AssertionError("成功确认不得调用退款");
+            }
+            public boolean confirm(RechargeFulfillmentOrder order) { return attempts.incrementAndGet() > 1; }
+        };
+        var service = new RechargeOutboxWorkerService(outboxes, orders, gateway,
+                new FakeFrequencyPort(true), BalanceDeltaFlushOutboxPort.noop(), funds,
+                notifications, new FixedNotifyPayloadSigner(), CLOCK, settings());
+        String eventId = outbox(type).eventId();
+        assertThat(service.processEvent(eventId, type, "worker")).isEqualTo(RechargeOutboxBatchResult.Outcome.FAILED);
+        assertThat(outboxes.successes).isEmpty();
+        assertThat(notifications.createdTasks).isEmpty();
+        assertThat(outboxes.failures).hasSize(1);
+        assertThat(service.processEvent(eventId, type, "worker")).isEqualTo(RechargeOutboxBatchResult.Outcome.SUCCEEDED);
+        assertThat(attempts).hasValue(2);
+        assertThat(gateway.dispatchRequests.size() + gateway.queryRequests.size()).isEqualTo(1);
+        assertThat(notifications.createdTasks).hasSize(1);
+        assertThat(outboxes.successes).containsExactly(eventId);
+    }
+
+    @Test
+    void confirmedMinisoReceiptReachesTerminalWriteBeforeMerchantNotification() {
+        var receipt = new MinisoFulfillmentReceipt("ORDER-1","A36",100023,"TEST-C1","13800138000",
+                "2026-10-01 00:00:00","2026-12-01 00:00:00",0);
+        var outboxPort = new FakeOutboxPort(outbox(OutboxEventType.SUPPLIER_DISPATCH));
+        var orderPort = new FakeFulfillmentOrderPort(dispatchableOrder());
+        var notifications = new FakeNotifyTaskPort();
+        var gateway = new FakeSupplierGatewayPort(SupplierGatewayResponse.success("ORDER-1","200","ok","{}")
+                .withMinisoReceipt(receipt));
+        var service = new RechargeOutboxWorkerService(outboxPort,orderPort,gateway,new FakeFrequencyPort(true),
+                new FakeBalanceDeltaOutboxPort(),new FakeBalanceReleasePort(BalanceReservationReleaseResult.releasedSuccess()),
+                notifications,new FixedNotifyPayloadSigner(),CLOCK,settings());
+        assertThat(service.processDue(1,0,10,"worker").succeeded()).isEqualTo(1);
+        assertThat(orderPort.statusUpdates).anySatisfy(update -> {
+            assertThat(update.dispatchStatus()).isEqualTo(FulfillmentDispatchStatus.SUCCESS);
+            assertThat(update.minisoReceipt()).isEqualTo(receipt);
+        });
+    }
 
     @Test
     void dispatchSuccessWritesSupplierFlowUpdatesOrderCreatesNotifyTaskAndCompletesOutbox() {
@@ -104,6 +602,55 @@ class RechargeOutboxWorkerServiceTest {
         assertThat(outboxPort.findByEventIds).containsExactly("dispatch-ORDER-1");
         assertThat(outboxPort.claimedOrderIds).containsExactly("ORDER-1");
         assertThat(outboxPort.successes).containsExactly("dispatch-ORDER-1");
+    }
+
+    @Test
+    void earlyTimerWakeupRearmsUntilPersistedDueThenDispatchesOnlyOnce() {
+        FakeOutboxPort outboxPort = new FakeOutboxPort(outbox(OutboxEventType.SUPPLIER_DISPATCH));
+        outboxPort.due = false;
+        // 现场复现：数据库舍入至 16:26:33，16:26:32.815 唤醒还剩 185ms。
+        outboxPort.pendingRetryDelay = Optional.of(Duration.ofMillis(185));
+        FakeSupplierGatewayPort supplierGateway = new FakeSupplierGatewayPort(
+                SupplierGatewayResponse.success("SUP-1001", "0", "success", "{}"));
+        FakeDispatchTimerPort timer = new FakeDispatchTimerPort();
+        RechargeOutboxWorkerService service = new RechargeOutboxWorkerService(
+                outboxPort, new FakeFulfillmentOrderPort(dispatchableOrder()), supplierGateway,
+                new FakeFrequencyPort(true), BalanceDeltaFlushOutboxPort.noop(),
+                BalanceReservationReleasePort.noop(), new FakeNotifyTaskPort(),
+                new FixedNotifyPayloadSigner(), CLOCK, settings(), timer);
+
+        assertThat(service.processEvent("dispatch-ORDER-1", OutboxEventType.SUPPLIER_DISPATCH, "timer"))
+                .isEqualTo(RechargeOutboxBatchResult.Outcome.DEFERRED);
+        assertThat(timer.calls).containsExactly(new TimerCall(
+                "dispatch-ORDER-1", OutboxEventType.SUPPLIER_DISPATCH, Duration.ofMillis(185)));
+        assertThat(outboxPort.claimedOrderIds).isEmpty();
+        assertThat(outboxPort.failures).isEmpty();
+        assertThat(supplierGateway.dispatchRequests).isEmpty();
+
+        outboxPort.due = true;
+        assertThat(service.processEvent("dispatch-ORDER-1", OutboxEventType.SUPPLIER_DISPATCH, "timer"))
+                .isEqualTo(RechargeOutboxBatchResult.Outcome.SUCCEEDED);
+        assertThat(service.processEvent("dispatch-ORDER-1", OutboxEventType.SUPPLIER_DISPATCH, "timer"))
+                .isEqualTo(RechargeOutboxBatchResult.Outcome.SKIPPED);
+        assertThat(supplierGateway.dispatchRequests).hasSize(1);
+        assertThat(timer.calls).hasSize(1);
+    }
+
+    @Test
+    void timerMissWithoutPendingEventDoesNotCreateAnEndlessWakeup() {
+        FakeDispatchTimerPort timer = new FakeDispatchTimerPort();
+        FakeSupplierGatewayPort gateway = new FakeSupplierGatewayPort(
+                SupplierGatewayResponse.success("unused", "0", "success", "{}"));
+        RechargeOutboxWorkerService service = new RechargeOutboxWorkerService(
+                new FakeOutboxPort(), new FakeFulfillmentOrderPort(dispatchableOrder()), gateway,
+                new FakeFrequencyPort(true), BalanceDeltaFlushOutboxPort.noop(),
+                BalanceReservationReleasePort.noop(), new FakeNotifyTaskPort(),
+                new FixedNotifyPayloadSigner(), CLOCK, settings(), timer);
+
+        assertThat(service.processEvent("missing", OutboxEventType.SUPPLIER_QUERY, "timer"))
+                .isEqualTo(RechargeOutboxBatchResult.Outcome.SKIPPED);
+        assertThat(timer.calls).isEmpty();
+        assertThat(gateway.dispatchRequests).isEmpty();
     }
 
     @Test
@@ -210,6 +757,42 @@ class RechargeOutboxWorkerServiceTest {
         assertThat(outboxPort.successes).containsExactly("dispatch-ORDER-1");
         assertThat(orderPort.statusUpdates.getLast().dispatchStatus()).isEqualTo(FulfillmentDispatchStatus.SUCCESS);
         assertThat(notifyTaskPort.createdTasks).isEmpty();
+    }
+
+    @Test void bankDispatchAndCancellationCreateTasksWithEmptyOriginalUrlWithoutMerchantKey() throws Exception {
+        for (var type : List.of(OutboxEventType.SUPPLIER_DISPATCH,OutboxEventType.INVALID_ORDER)) {
+            var original=orderWithNotifyUrl("");
+            var order=type==OutboxEventType.SUPPLIER_DISPATCH ? original : new RechargeFulfillmentOrder(
+                    original.orderId(),original.outOrderSn(),original.orgCode(),original.account(),original.productId(),
+                    original.selectedProductId(),"MINISO",original.orderPrice(),"",12,"DB_PERSISTED","PASSED",true,true);
+            var outbox=new FakeOutboxPort(outbox(type));
+            var orders=new FakeFulfillmentOrderPort(order);
+            // 详细设计9.8：银行通知测试也必须具有已核实的MINISO作废凭据，不能绕过释放授权。
+            orders.hasTrustedVoidReceipt = type == OutboxEventType.INVALID_ORDER;
+            var supplier=new FakeSupplierGatewayPort(SupplierGatewayResponse.success("SUP","200","ok","{}"));
+            var tasks=new FakeNotifyTaskPort();
+            var route=new MerchantNotifyRoute(NotifyDeliveryChannel.BOCOM_OPENAPI,"A36","r1",
+                    "https://bank.invalid/api/trade/J_IEP_001_2104/v1","protocol","app","RSA","key1","bank1");
+            MerchantNotifyPayloadSigner signer=new MerchantNotifyPayloadSigner() {
+                public Map<String,String> signOrderStatus(RechargeFulfillmentOrder o,String s,Instant t) {throw new AssertionError("no HMAC");}
+                public Map<String,String> signWriteOff(RechargeFulfillmentOrder o,Instant t) {throw new AssertionError("no HMAC");}
+            };
+            var preparation=new MerchantNotifyPreparationService((org,url)->java.util.Optional.of(route),signer,null,CLOCK);
+            var service=new RechargeOutboxWorkerService(outbox,orders,supplier,command -> {},
+                    new FakeFrequencyPort(true),BalanceDeltaFlushOutboxPort.noop(),BalanceReservationReleasePort.noop(),
+                    tasks,signer,RechargeDispatchTimerPort.noop(),CLOCK,settings(),()->null,preparation);
+            var result=service.processDue(1,0,10,"worker",List.of(type),1);
+            assertThat(result.succeeded()).isEqualTo(1);
+            assertThat(tasks.createdTasks).hasSize(1);
+            var encoded = new com.fasterxml.jackson.databind.ObjectMapper().readTree(tasks.createdTasks.getFirst().encodedPayload());
+            assertThat(encoded.path("operate_type").asText()).isEqualTo(
+                    type==OutboxEventType.SUPPLIER_DISPATCH ? "1" : "3");
+            assertThat(tasks.createdTasks.getFirst().payload()).doesNotContainKeys("sign","keyId");
+            if (type == OutboxEventType.INVALID_ORDER) {
+                assertThat(orders.authorization).isNotNull();
+                assertThat(orders.completedReleaseDeltas).hasSize(1);
+            }
+        }
     }
 
     @Test
@@ -494,7 +1077,7 @@ class RechargeOutboxWorkerServiceTest {
         assertThat(notifyTaskPort.createdTasks).singleElement().satisfies(task ->
                 assertThat(task.taskId()).isEqualTo("notify-order-ORDER-1-6"));
         assertThat(balanceReleasePort.commands).singleElement().satisfies(command -> {
-            assertThat(command.releaseEventId()).isEqualTo("supplier-query-ORDER-1");
+            assertThat(command.releaseEventId()).isEqualTo("balance-flush-release-ORDER-1");
             assertThat(command.amount()).isEqualTo(5200L);
         });
         assertThat(balanceDeltaOutboxPort.commands).singleElement().satisfies(command -> {
@@ -506,9 +1089,75 @@ class RechargeOutboxWorkerServiceTest {
     }
 
     @Test
+    void minisoRedemptionBlocksBeforeAfterRemoteVoidAndTerminalReleaseCompensation() {
+        for (int scenario = 0; scenario < 3; scenario++) {
+            int stage = scenario;
+            var order =
+                    new RechargeFulfillmentOrder(
+                            "ORDER-1",
+                            "OUT-1",
+                            "A36",
+                            "13800138000",
+                            "P",
+                            "SKU",
+                            "MINISO",
+                            5200,
+                            "https://merchant.example",
+                            stage == 2 ? 6 : 12,
+                            "DB_PERSISTED",
+                            "PASSED",
+                            true,
+                            true);
+            var outbox = new FakeOutboxPort(outbox(OutboxEventType.INVALID_ORDER));
+            var orders = new FakeFulfillmentOrderPort(order);
+            var gateway =
+                    new FakeSupplierGatewayPort(
+                            SupplierGatewayResponse.success("SUP", "200", "ok", "{}"));
+            var release =
+                    new FakeBalanceReleasePort(BalanceReservationReleaseResult.releasedSuccess());
+            var deltas = new FakeBalanceDeltaOutboxPort();
+            var notify = new FakeNotifyTaskPort();
+            var checks = new AtomicInteger();
+            var guard =
+                    new MinisoWriteOffProtection() {
+                        public boolean blockInvalidation(String eventId, String orderId) {
+                            return stage != 1 || checks.incrementAndGet() > 1;
+                        }
+
+                        public void assertVoidAllowed(String orderId) {}
+                    };
+            var service =
+                    new RechargeOutboxWorkerService(
+                            outbox,
+                            orders,
+                            gateway,
+                            command -> {},
+                            new FakeFrequencyPort(true),
+                            deltas,
+                            release,
+                            notify,
+                            new FixedNotifyPayloadSigner(),
+                            RechargeDispatchTimerPort.noop(),
+                            CLOCK,
+                            settings(),
+                            () -> guard);
+            service.processDue(1, 0, 10, "worker", List.of(OutboxEventType.INVALID_ORDER), 1);
+            assertThat(release.commands).isEmpty();
+            assertThat(deltas.commands).isEmpty();
+            assertThat(notify.createdTasks).isEmpty();
+            assertThat(outbox.manualRequired).hasSize(1);
+            assertThat(gateway.invalidRequests).hasSize(stage == 1 ? 1 : 0);
+            assertThat(orders.statusUpdates)
+                    .noneMatch(
+                            update ->
+                                    update.dispatchStatus() == FulfillmentDispatchStatus.CANCELLED);
+        }
+    }
+
+    @Test
     void invalidOrderSuccessUpdatesLocalStateCreatesWriteOffNotifyAndCompletesOutbox() {
         FakeOutboxPort outboxPort = new FakeOutboxPort(outbox(OutboxEventType.INVALID_ORDER));
-        FakeFulfillmentOrderPort orderPort = new FakeFulfillmentOrderPort(dispatchableOrder());
+        FakeFulfillmentOrderPort orderPort = new FakeFulfillmentOrderPort(successfulOrder());
         FakeSupplierGatewayPort supplierGateway = new FakeSupplierGatewayPort(
                 SupplierGatewayResponse.success("SUP-INVALID-1", "0", "invalid success", "{\"status\":\"SUCCESS\"}"));
         FakeNotifyTaskPort notifyTaskPort = new FakeNotifyTaskPort();
@@ -537,10 +1186,12 @@ class RechargeOutboxWorkerServiceTest {
         assertThat(orderPort.statusUpdates)
                 .extracting(OrderFulfillmentStatusUpdate::dispatchStatus)
                 .containsExactly(FulfillmentDispatchStatus.CANCEL_REQUESTED, FulfillmentDispatchStatus.CANCELLED);
-        assertThat(orderPort.statusUpdates.getLast().orderStatus()).isEqualTo(6);
+        assertThat(orderPort.statusUpdates.getLast().orderStatus()).isEqualTo(12);
+        assertThat(orderPort.statusUpdates.getFirst().orderStatus()).isEqualTo(12);
+        assertThat(orderPort.statusUpdates.getLast().invalidTime()).isEqualTo(CLOCK.instant());
         assertThat(notifyTaskPort.createdTasks.getFirst().notifyType()).isEqualTo("VOUCHER_STATE");
         assertThat(notifyTaskPort.createdTasks.getFirst().payload())
-                .containsEntry("useState", "2")
+                .containsEntry("useState", "3")
                 .containsEntry("sign", "signed-write-off");
         assertThat(outboxPort.successes).containsExactly("dispatch-ORDER-1");
         assertThat(balanceReleasePort.commands).singleElement().satisfies(command -> {
@@ -548,7 +1199,7 @@ class RechargeOutboxWorkerServiceTest {
             assertThat(command.outOrderSn()).isEqualTo("OUT-1");
             assertThat(command.amount()).isEqualTo(5200L);
             assertThat(command.releaseType()).isEqualTo("RELEASE");
-            assertThat(command.releaseEventId()).isEqualTo("dispatch-ORDER-1");
+            assertThat(command.releaseEventId()).isEqualTo("balance-flush-release-ORDER-1");
         });
         assertThat(balanceDeltaOutboxPort.commands).singleElement().satisfies(command -> {
             assertThat(command.orderId()).isEqualTo("ORDER-1");
@@ -561,7 +1212,12 @@ class RechargeOutboxWorkerServiceTest {
     @Test
     void invalidOrderSuccessSkipsWriteOffNotifyWhenOrderNotifyUrlIsBlank() {
         FakeOutboxPort outboxPort = new FakeOutboxPort(outbox(OutboxEventType.INVALID_ORDER));
-        FakeFulfillmentOrderPort orderPort = new FakeFulfillmentOrderPort(orderWithNotifyUrl(""));
+        var original = successfulOrder();
+        FakeFulfillmentOrderPort orderPort = new FakeFulfillmentOrderPort(new RechargeFulfillmentOrder(
+                original.orderId(), original.outOrderSn(), original.orgCode(), original.account(),
+                original.productId(), original.selectedProductId(), original.supplierChannel(),
+                original.orderPrice(), "", original.orderStatus(), original.persistStatus(),
+                original.validationStatus(), original.dispatchAllowed(), original.balanceReserved()));
         FakeSupplierGatewayPort supplierGateway = new FakeSupplierGatewayPort(
                 SupplierGatewayResponse.success("SUP-INVALID-1", "0", "invalid success", "{\"status\":\"SUCCESS\"}"));
         FakeNotifyTaskPort notifyTaskPort = new FakeNotifyTaskPort();
@@ -589,6 +1245,36 @@ class RechargeOutboxWorkerServiceTest {
         assertThat(balanceReleasePort.commands).hasSize(1);
         assertThat(balanceDeltaOutboxPort.commands).hasSize(1);
         assertThat(notifyTaskPort.createdTasks).isEmpty();
+    }
+
+    @Test
+    void failedTaskCompletionAfterRefundCommitRetriesWithoutSupplierOrSecondFundsOperation() {
+        var original = successfulOrder();
+        var outstanding = new RechargeFulfillmentOrder(original.orderId(), original.outOrderSn(), original.orgCode(),
+                original.account(), original.productId(), original.selectedProductId(), original.supplierChannel(),
+                original.orderPrice(), "", 12, "DB_PERSISTED", "PASSED", true, true, "CANCELLED", CLOCK.instant());
+        var committed = new RechargeFulfillmentOrder(original.orderId(), original.outOrderSn(), original.orgCode(),
+                original.account(), original.productId(), original.selectedProductId(), original.supplierChannel(),
+                original.orderPrice(), "", 12, "DB_PERSISTED", "PASSED", true, false, "CANCELLED", CLOCK.instant());
+        var outboxes = new FakeOutboxPort(outbox(OutboxEventType.INVALID_ORDER));
+        outboxes.failNextSuccess = true;
+        var orders = new FakeFulfillmentOrderPort(new HashMap<>(Map.of(outstanding.orderId(), outstanding)));
+        var deltas = new FakeBalanceDeltaOutboxPort();
+        var funds = new FakeBalanceReleasePort(BalanceReservationReleaseResult.releasedSuccess());
+        var gateway = new FakeSupplierGatewayPort(SupplierGatewayResponse.failed("", "unexpected", "must not call", ""));
+        var worker = new RechargeOutboxWorkerService(outboxes, orders, gateway, new FakeFrequencyPort(true),
+                deltas, funds, new FakeNotifyTaskPort(), new FixedNotifyPayloadSigner(), CLOCK, settings());
+        assertThat(worker.processEvent(outbox(OutboxEventType.INVALID_ORDER).eventId(), OutboxEventType.INVALID_ORDER, "worker"))
+                .isEqualTo(RechargeOutboxBatchResult.Outcome.FAILED);
+        assertThat(funds.commands).hasSize(1);
+        assertThat(deltas.commands).hasSize(1);
+        orders.ordersById.put(committed.orderId(), committed);
+        assertThat(worker.processEvent(outbox(OutboxEventType.INVALID_ORDER).eventId(), OutboxEventType.INVALID_ORDER, "worker"))
+                .isEqualTo(RechargeOutboxBatchResult.Outcome.SUCCEEDED);
+        assertThat(funds.commands).hasSize(1);
+        assertThat(deltas.commands).hasSize(1);
+        assertThat(gateway.invalidRequests).isEmpty();
+        assertThat(gateway.dispatchRequests).isEmpty();
     }
 
     @Test
@@ -1177,6 +1863,71 @@ class RechargeOutboxWorkerServiceTest {
                 "");
     }
 
+    @Test
+    void cancelledSuccessResumesBalanceReleaseWithoutCallingSupplierOrChangingFactTime() {
+        for (var eventType : List.of(OutboxEventType.INVALID_ORDER, OutboxEventType.SUPPLIER_QUERY,
+                OutboxEventType.SUPPLIER_DISPATCH)) {
+            var base = successfulOrder();
+            Instant originalTime = CLOCK.instant().minusSeconds(120);
+            var cancelled = new RechargeFulfillmentOrder(base.orderId(), base.outOrderSn(), base.orgCode(),
+                    base.account(), base.productId(), base.selectedProductId(), base.supplierChannel(),
+                    base.orderPrice(), base.notifyUrl(), 12, base.persistStatus(), base.validationStatus(),
+                    true, true, FulfillmentDispatchStatus.CANCELLED.name(), originalTime);
+            var outbox = new FakeOutboxPort(outbox(eventType));
+            var orders = new FakeFulfillmentOrderPort(cancelled);
+            var gateway = new FakeSupplierGatewayPort(SupplierGatewayResponse.success("unused", "200", "", "{}"));
+            var release = new FakeBalanceReleasePort(BalanceReservationReleaseResult.releasedSuccess());
+            var notify = new FakeNotifyTaskPort();
+            var service = new RechargeOutboxWorkerService(outbox, orders, gateway, new FakeFrequencyPort(true),
+                    new FakeBalanceDeltaOutboxPort(), release, notify, new FixedNotifyPayloadSigner(), CLOCK, settings());
+
+            var result = service.processDue(1, 0, 10, "worker", List.of(eventType), 1);
+
+            assertThat(result.succeeded()).isEqualTo(1);
+            assertThat(cancelled.terminalBalanceReleasePending()).isTrue();
+            assertThat(gateway.invalidRequests).isEmpty();
+            assertThat(gateway.dispatchRequests).isEmpty();
+            assertThat(gateway.queryRequests).isEmpty();
+            assertThat(orders.statusUpdates).isEmpty();
+            assertThat(release.commands).hasSize(1);
+            assertThat(notify.createdTasks.getFirst().payload())
+                    .containsEntry("invalidTime", originalTime.toString());
+            assertThat(notify.createdTasks).noneMatch(task -> "6".equals(task.bizStatus()));
+        }
+    }
+
+    @Test
+    void pendingIssuanceCannotBecomeSuccessThroughInvalidation() {
+        var outbox = new FakeOutboxPort(outbox(OutboxEventType.INVALID_ORDER));
+        var orders = new FakeFulfillmentOrderPort(dispatchableOrder());
+        var gateway = new FakeSupplierGatewayPort(SupplierGatewayResponse.success("unused", "200", "", "{}"));
+        var notify = new FakeNotifyTaskPort();
+        var service = new RechargeOutboxWorkerService(outbox, orders, gateway, new FakeFrequencyPort(true),
+                new FakeBalanceDeltaOutboxPort(), new FakeBalanceReleasePort(BalanceReservationReleaseResult.releasedSuccess()),
+                notify, new FixedNotifyPayloadSigner(), CLOCK, settings());
+        service.processDue(1, 0, 10, "worker", List.of(OutboxEventType.INVALID_ORDER), 1);
+        assertThat(gateway.invalidRequests).isEmpty();
+        assertThat(orders.statusUpdates).isEmpty();
+        assertThat(notify.createdTasks).isEmpty();
+    }
+
+    @Test
+    void supplierProcessingInvalidationKeepsRecoveryTaskAndDoesNotReleaseBalance() {
+        var outbox = new FakeOutboxPort(outbox(OutboxEventType.INVALID_ORDER));
+        var orders = new FakeFulfillmentOrderPort(successfulOrder());
+        var gateway = new FakeSupplierGatewayPort(SupplierGatewayResponse.processing("SUP", "202", "processing", "{}"));
+        var release = new FakeBalanceReleasePort(BalanceReservationReleaseResult.releasedSuccess());
+        var notify = new FakeNotifyTaskPort();
+        var service = new RechargeOutboxWorkerService(outbox, orders, gateway, new FakeFrequencyPort(true),
+                new FakeBalanceDeltaOutboxPort(), release, notify, new FixedNotifyPayloadSigner(), CLOCK, settings());
+        service.processDue(1, 0, 10, "worker", List.of(OutboxEventType.INVALID_ORDER), 1);
+        assertThat(outbox.successes).isEmpty();
+        assertThat(outbox.failures).hasSize(1);
+        assertThat(release.commands).isEmpty();
+        assertThat(notify.createdTasks).isEmpty();
+        assertThat(orders.statusUpdates.getLast().orderStatus()).isEqualTo(12);
+    }
+
     private static RechargeFulfillmentOrder dispatchableOrder() {
         return dispatchableOrder("ORDER-1");
     }
@@ -1306,6 +2057,10 @@ class RechargeOutboxWorkerServiceTest {
         private final List<String> claimedOrderIds = new ArrayList<>();
         private final List<String> findByEventIds = new ArrayList<>();
         private int scanCount;
+        private int successFailures;
+        private boolean due = true;
+        private boolean failNextSuccess;
+        private Optional<Duration> pendingRetryDelay = Optional.empty();
 
         private FakeOutboxPort(RechargeOutboxEvent... events) {
             this.events = List.of(events);
@@ -1330,9 +2085,15 @@ class RechargeOutboxWorkerServiceTest {
         public Optional<RechargeOutboxEvent> findDueByEventId(String eventId, OutboxEventType eventType) {
             findByEventIds.add(eventId);
             return events.stream()
+                    .filter(event -> due && !successes.contains(event.eventId()))
                     .filter(event -> event.eventId().equals(eventId))
                     .filter(event -> event.eventType() == eventType)
                     .findFirst();
+        }
+
+        @Override
+        public Optional<Duration> findPendingRetryDelay(String eventId, OutboxEventType eventType) {
+            return successes.contains(eventId) ? Optional.empty() : pendingRetryDelay;
         }
 
         @Override
@@ -1343,6 +2104,8 @@ class RechargeOutboxWorkerServiceTest {
 
         @Override
         public void markSuccess(RechargeOutboxEvent event) {
+            if (successFailures-- > 0) throw new IllegalStateException("outbox completion unavailable");
+            if (failNextSuccess) { failNextSuccess = false; throw new IllegalStateException("injected failure after funds commit"); }
             successes.add(event.eventId());
         }
 
@@ -1365,13 +2128,21 @@ class RechargeOutboxWorkerServiceTest {
         private final List<OrderFulfillmentStatusUpdate> statusUpdates = new ArrayList<>();
         private final List<String> balanceReleasedOrderIds = new ArrayList<>();
         private final Map<String, SupplierFlowSnapshot> latestSupplierFlowsByOrderId = new HashMap<>();
+        private MinisoBalanceReleaseAuthorization authorization;
+        private String noReleaseSourceEventId;
+        private Runnable onAuthorizationRead = () -> { };
+        private boolean hasTrustedVoidReceipt;
+        private String authorizationFault = "";
+        private int completionFailures;
+        private int flowUpdateFailures;
+        private final Map<String, BalanceDeltaFlushOutboxCommand> completedReleaseDeltas = new HashMap<>();
 
         private FakeFulfillmentOrderPort(RechargeFulfillmentOrder order) {
             this(Map.of(order.orderId(), order));
         }
 
         private FakeFulfillmentOrderPort(Map<String, RechargeFulfillmentOrder> ordersById) {
-            this.ordersById = ordersById;
+            this.ordersById = new HashMap<>(ordersById);
         }
 
         @Override
@@ -1385,6 +2156,13 @@ class RechargeOutboxWorkerServiceTest {
         }
 
         @Override
+        public boolean hasSupplierInvalidationAttempt(String orderId, String supplierRequestId) {
+            return flowStarts.stream().anyMatch(flow -> flow.orderId().equals(orderId)
+                    && flow.supplierRequestId().equals(supplierRequestId)
+                    && "INVALID_ORDER".equals(flow.requestPayload().get("operation")));
+        }
+
+        @Override
         public long insertSupplierFlowStart(SupplierFlowStartCommand command) {
             flowStarts.add(command);
             latestSupplierFlowsByOrderId.put(command.orderId(), new SupplierFlowSnapshot(99L, command.status()));
@@ -1393,12 +2171,66 @@ class RechargeOutboxWorkerServiceTest {
 
         @Override
         public void updateSupplierFlow(SupplierFlowUpdateCommand command) {
+            if (flowUpdateFailures-- > 0) throw new IllegalStateException("supplier audit response write failed");
             flowUpdates.add(command);
         }
 
         @Override
         public void updateFulfillmentStatus(OrderFulfillmentStatusUpdate update) {
             statusUpdates.add(update);
+            var order = ordersById.get(update.orderId());
+            if (order != null && "MINISO".equals(order.supplierChannel())) {
+                ordersById.put(order.orderId(), new RechargeFulfillmentOrder(order.orderId(), order.outOrderSn(),
+                        order.orgCode(), order.account(), order.productId(), order.selectedProductId(), order.supplierChannel(),
+                        order.orderPrice(), order.notifyUrl(), update.orderStatus(), order.persistStatus(), order.validationStatus(),
+                        order.dispatchAllowed(), order.balanceReserved(), update.dispatchStatus().name(), update.invalidTime()));
+            }
+        }
+
+        @Override
+        public Optional<MinisoBalanceReleaseAuthorization> findMinisoReleaseAuthorization(String orderId) {
+            onAuthorizationRead.run();
+            return Optional.ofNullable(authorization);
+        }
+
+        @Override
+        public boolean isMinisoTerminalNoReleaseRequired(String orderId) {
+            return noReleaseSourceEventId != null;
+        }
+
+        @Override
+        public Optional<MinisoBalanceReleaseAuthorization> authorizeMinisoTerminalRelease(
+                OrderFulfillmentStatusUpdate update, String sourceEventId) {
+            String fault = authorizationFault;
+            authorizationFault = "";
+            if (fault.equals("before-authorization")) throw new IllegalStateException("authorization unavailable");
+            if (update.minisoReceipt() == null && !hasTrustedVoidReceipt) {
+                throw new MinisoWriteOffException(MinisoWriteOffException.Reason.RELEASE_EVIDENCE_MISSING);
+            }
+            var order = ordersById.get(update.orderId());
+            updateFulfillmentStatus(update);
+            if (!order.balanceReserved()) {
+                noReleaseSourceEventId = sourceEventId;
+                return Optional.empty();
+            }
+            authorization = new MinisoBalanceReleaseAuthorization(order.orderId(), order.orgCode(), order.outOrderSn(),
+                    sourceEventId, order.orderPrice(), CLOCK.instant());
+            if (fault.equals("after-authorization")) throw new IllegalStateException("authorization response lost");
+            return Optional.of(authorization);
+        }
+
+        @Override
+        public void completeMinisoBalanceRelease(MinisoBalanceReleaseAuthorization supplied) {
+            if (completionFailures-- > 0) throw new IllegalStateException("release completion unavailable");
+            assertThat(supplied).isEqualTo(authorization);
+            completedReleaseDeltas.putIfAbsent("balance-flush-release-" + supplied.orderId(),
+                    new BalanceDeltaFlushOutboxCommand(supplied.orgCode(), supplied.orderId(), supplied.outOrderSn(),
+                            supplied.amount(), "RELEASE", ""));
+            var order = ordersById.get(supplied.orderId());
+            ordersById.put(order.orderId(), new RechargeFulfillmentOrder(order.orderId(), order.outOrderSn(),
+                    order.orgCode(), order.account(), order.productId(), order.selectedProductId(), order.supplierChannel(),
+                    order.orderPrice(), order.notifyUrl(), order.orderStatus(), order.persistStatus(), order.validationStatus(),
+                    order.dispatchAllowed(), false, order.dispatchStatus(), order.invalidTime()));
         }
 
         @Override
@@ -1523,6 +2355,7 @@ class RechargeOutboxWorkerServiceTest {
         @Override
         public SupplierGatewayResponse invalid(SupplierInvalidGatewayRequest request) {
             invalidRequests.add(request);
+            if (dispatchException != null) throw dispatchException;
             return dispatchResponses.getFirst();
         }
     }
@@ -1638,10 +2471,14 @@ class RechargeOutboxWorkerServiceTest {
     private static final class FakeNotifyTaskPort implements RechargeNotifyTaskPort {
 
         private final List<RechargeNotifyTaskDraft> createdTasks = new ArrayList<>();
+        private int failuresRemaining;
 
         @Override
         public void insertIfAbsent(RechargeNotifyTaskDraft task) {
-            createdTasks.add(task);
+            if (failuresRemaining-- > 0) throw new IllegalStateException("notify creation unavailable");
+            if (createdTasks.stream().noneMatch(existing -> existing.taskId().equals(task.taskId()))) {
+                createdTasks.add(task);
+            }
         }
     }
 
@@ -1669,6 +2506,35 @@ class RechargeOutboxWorkerServiceTest {
             commands.add(command);
             return result;
         }
+
+        @Override
+        public boolean confirm(RechargeFulfillmentOrder order) { return true; }
+    }
+
+    /** 仅模拟释放端口的幂等合同，不代表执行或验证真实Redis Lua。 */
+    private static final class IdempotentBalanceReleasePort implements BalanceReservationReleasePort {
+        private long balanceIncrease;
+        private BalanceReservationReleaseCommand firstCommand;
+        private String fault = "";
+
+        @Override
+        public BalanceReservationReleaseResult release(BalanceReservationReleaseCommand command) {
+            String currentFault = fault;
+            fault = "";
+            if (currentFault.equals("redis-unavailable")) return BalanceReservationReleaseResult.failed("DOWN", "unavailable");
+            if (firstCommand != null) {
+                assertThat(command.orgCode()).isEqualTo(firstCommand.orgCode());
+                assertThat(command.orderId()).isEqualTo(firstCommand.orderId());
+                assertThat(command.outOrderSn()).isEqualTo(firstCommand.outOrderSn());
+                assertThat(command.releaseEventId()).isEqualTo(firstCommand.releaseEventId());
+                assertThat(command.amount()).isEqualTo(firstCommand.amount());
+                return BalanceReservationReleaseResult.alreadyReleasedSuccess();
+            }
+            firstCommand = command;
+            balanceIncrease += command.amount();
+            if (currentFault.equals("redis-response-lost")) throw new IllegalStateException("redis response lost");
+            return BalanceReservationReleaseResult.releasedSuccess();
+        }
     }
 
     private static final class FixedNotifyPayloadSigner implements MerchantNotifyPayloadSigner {
@@ -1687,7 +2553,8 @@ class RechargeOutboxWorkerServiceTest {
             return Map.of(
                     "orderId", order.orderId(),
                     "outOrderSn", order.outOrderSn(),
-                    "useState", "2",
+                    "useState", "3",
+                    "invalidTime", invalidTime.toString(),
                     "sign", "signed-write-off");
         }
     }

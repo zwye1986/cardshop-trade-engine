@@ -10,11 +10,13 @@ import java.util.Map;
  */
 public interface V1CardApiClient {
 
-    String getToken(String appId, String appSecret) throws Exception;
+    Credentials getToken(String appId, String appSecret) throws Exception;
 
     ApiResponse createRechargeOrder(String token, Map<String, Object> payload, boolean sm4Enabled, String aesKey) throws Exception;
 
     ApiResponse getRechargeOrder(String token, Map<String, Object> payload, boolean sm4Enabled, String aesKey) throws Exception;
+
+    ApiResponse invalidRechargeOrder(String token, Map<String, Object> payload, boolean sm4Enabled, String aesKey) throws Exception;
 
     /**
      * 单次 HTTP 调用的客户端侧耗时拆分。

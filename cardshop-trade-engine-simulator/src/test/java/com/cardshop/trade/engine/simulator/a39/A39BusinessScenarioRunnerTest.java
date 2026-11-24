@@ -14,29 +14,50 @@ class A39BusinessScenarioRunnerTest {
     @Test
     void createPayloadCarriesRuntimeRequiredFieldsWithoutSigningThem() throws Exception {
         CapturingClient client = new CapturingClient(new V1CardApiClient.ApiResponse("505", "订单号重复", Map.of()));
-        A39BusinessScenarioRunner runner = new A39BusinessScenarioRunner(client, new V1Sm3Signer(), Duration.ZERO);
+        A39BusinessScenarioRunner runner = new A39BusinessScenarioRunner(client, new V12Signer(), Duration.ZERO);
 
         runner.run(options("OUT-1", 1));
 
         assertThat(client.createPayload)
                 .containsEntry("order_price", 5200L)
                 .containsEntry("product_type", 1);
-        assertThat(client.createPayload.get("sign")).isEqualTo("2504f57140911a9c8484489fb634086a9a1ab60d9ca47131218c06f9ddb18268");
+        assertThat(client.createPayload.get("sign")).isEqualTo("dfcb7d93f3dc20eb3b37ed8d95f80fb8ea5483d2f49fd463d6f9109bd767a1d1");
     }
 
     @Test
     void queryRunsForAcceptedOrAsyncCreateResponsesOnly() throws Exception {
         CapturingClient accepted = new CapturingClient(new V1CardApiClient.ApiResponse("200", "操作成功", Map.of()));
-        new A39BusinessScenarioRunner(accepted, new V1Sm3Signer(), Duration.ZERO).run(options("OUT-2", 2));
+        new A39BusinessScenarioRunner(accepted, new V12Signer(), Duration.ZERO).run(options("OUT-2", 2));
         assertThat(accepted.queryPayloads).hasSize(2);
 
         CapturingClient async = new CapturingClient(new V1CardApiClient.ApiResponse("510", "请等待，稍后重新获卡", Map.of()));
-        new A39BusinessScenarioRunner(async, new V1Sm3Signer(), Duration.ZERO).run(options("OUT-3", 2));
+        new A39BusinessScenarioRunner(async, new V12Signer(), Duration.ZERO).run(options("OUT-3", 2));
         assertThat(async.queryPayloads).hasSize(2);
 
         CapturingClient failed = new CapturingClient(new V1CardApiClient.ApiResponse("501", "验签不合规", Map.of()));
-        new A39BusinessScenarioRunner(failed, new V1Sm3Signer(), Duration.ZERO).run(options("OUT-4", 2));
+        new A39BusinessScenarioRunner(failed, new V12Signer(), Duration.ZERO).run(options("OUT-4", 2));
         assertThat(failed.queryPayloads).isEmpty();
+    }
+
+    @Test
+    void persistentHistoricalDuplicateDoesNotTriggerQueryOrAnotherCreate() throws Exception {
+        var client = new CapturingClient(new V1CardApiClient.ApiResponse("505", "订单号重复", Map.of()));
+        var result = new A39BusinessScenarioRunner(client, new V12Signer(), Duration.ZERO).run(options("OLD-OUT", 3));
+        assertThat(result.createResponse().code()).isEqualTo("505");
+        assertThat(result.queryResponses()).isEmpty();
+        assertThat(client.queryPayloads).isEmpty();
+        assertThat(client.createCount).isOne();
+    }
+
+    @Test
+    void ambiguousHistoricalQueryIsNeverInterpretedAsSuccessfulTerminalOrder() throws Exception {
+        var client = new CapturingClient(new V1CardApiClient.ApiResponse("200", "操作成功", Map.of()));
+        client.queryResponses.add(new V1CardApiClient.ApiResponse("500", "系统繁忙，请联系人工核查", Map.of()));
+        var result = new A39BusinessScenarioRunner(client, new V12Signer(), Duration.ZERO).run(options("OLD-OUT", 1));
+        assertThat(result.queryResponses()).hasSize(1);
+        assertThat(result.queryResponses().getFirst().code()).isEqualTo("500");
+        assertThat(result.queryResponses().getFirst().data()).doesNotContainKey("order_status");
+        assertThat(client.createCount).isOne();
     }
 
     @Test
@@ -47,7 +68,7 @@ class A39BusinessScenarioRunnerTest {
         client.queryResponses.add(new V1CardApiClient.ApiResponse("200", "操作成功", Map.of("order_status", "12")));
         List<String> logs = new ArrayList<>();
 
-        new A39BusinessScenarioRunner(client, new V1Sm3Signer(), Duration.ZERO, logs::add)
+        new A39BusinessScenarioRunner(client, new V12Signer(), Duration.ZERO, logs::add)
                 .run(options("OUT-5", 3));
 
         assertThat(logs)
@@ -56,6 +77,18 @@ class A39BusinessScenarioRunnerTest {
                         "[A39][ORDER][status-change] out_order_sn=OUT-5 order_status=2 source=query#1",
                         "[A39][ORDER][status-change] out_order_sn=OUT-5 order_status=12 source=query#3"
                 );
+    }
+
+    @Test
+    void registersMerchantCredentialAndTrustedOrderSeparatelyBeforeSending() throws Exception {
+        CapturingClient client = new CapturingClient(new V1CardApiClient.ApiResponse("505", "订单号重复", Map.of()));
+        List<String> events = new ArrayList<>();
+        client.beforeCreate = () -> assertThat(events).containsExactly("merchant:test-key", "order:OUT-6:18186222336");
+        new A39BusinessScenarioRunner(client, new V12Signer(), Duration.ZERO, ignored -> { },
+                credential -> events.add("merchant:" + credential.keyId()),
+                (order, account) -> events.add("order:" + order + ":" + account))
+                .run(options("OUT-6", 0));
+        assertThat(client.createPayload).containsEntry("out_order_sn", "OUT-6");
     }
 
     private static A39SimulatorOptions options(String outOrderSn, int queryAttempts) {
@@ -95,7 +128,14 @@ class A39BusinessScenarioRunnerTest {
 
     private static final class CapturingClient implements V1CardApiClient {
 
+        @Override
+        public ApiResponse invalidRechargeOrder(String token, Map<String, Object> payload, boolean sm4Enabled, String aesKey) {
+            throw new AssertionError("scenario mode must not invalidate orders");
+        }
+
         private final ApiResponse createResponse;
+        private int createCount;
+        private Runnable beforeCreate = () -> { };
         private Map<String, Object> createPayload = Map.of();
         private final List<Map<String, Object>> queryPayloads = new ArrayList<>();
         private final List<ApiResponse> queryResponses = new ArrayList<>();
@@ -105,12 +145,14 @@ class A39BusinessScenarioRunnerTest {
         }
 
         @Override
-        public String getToken(String appId, String appSecret) {
-            return "token";
+        public Credentials getToken(String appId, String appSecret) {
+            return new Credentials("token", "test-key", TestKeys.KEY);
         }
 
         @Override
         public ApiResponse createRechargeOrder(String token, Map<String, Object> payload, boolean sm4Enabled, String aesKey) {
+            beforeCreate.run();
+            createCount++;
             this.createPayload = Map.copyOf(payload);
             return createResponse;
         }

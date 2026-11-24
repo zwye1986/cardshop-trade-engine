@@ -63,6 +63,8 @@ public record A39SimulatorOptions(
     private static final int DEFAULT_LOAD_CONCURRENCY = 10;
     private static final int DEFAULT_LOAD_TOTAL_ORDERS = 200;
     private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
+    // 覆盖服务端5分钟等待并留10秒网络余量，仅作废模式使用；参见详细设计9.3.4。
+    private static final Duration INVALIDATION_REQUEST_TIMEOUT = Duration.ofSeconds(310);
     private static final int DEFAULT_ERROR_SAMPLE_LIMIT = 20;
     private static final Duration DEFAULT_PROGRESS_INTERVAL = Duration.ofSeconds(10);
     private static final DateTimeFormatter ORDER_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
@@ -73,7 +75,8 @@ public record A39SimulatorOptions(
         baseUrl = requireText(baseUrl, "baseUrl");
         appId = requireText(appId, "appId");
         appSecret = requireText(appSecret, "appSecret");
-        aesKey = requireText(aesKey, "aesKey");
+        // V1.2明文测试不要求aesKey；请求签名只用getToken签发的signKey，见详细设计3.1。
+        aesKey = requestSm4Enabled ? requireText(aesKey, "aesKey") : Objects.toString(aesKey, "");
         productId = requireText(productId, "productId");
         account = requireText(account, "account");
         outOrderSn = requireText(outOrderSn, "outOrderSn");
@@ -93,8 +96,11 @@ public record A39SimulatorOptions(
         queryInterval = queryInterval == null || queryInterval.isNegative() ? DEFAULT_QUERY_INTERVAL : queryInterval;
         callbackWait = callbackWait == null || callbackWait.isNegative() ? DEFAULT_CALLBACK_WAIT : callbackWait;
         requestTimeout = requestTimeout == null || requestTimeout.isZero() || requestTimeout.isNegative()
-                ? DEFAULT_REQUEST_TIMEOUT
+                ? (mode == A39SimulatorMode.INVALIDATE ? INVALIDATION_REQUEST_TIMEOUT : DEFAULT_REQUEST_TIMEOUT)
                 : requestTimeout;
+        if (mode == A39SimulatorMode.INVALIDATE && requestTimeout.compareTo(INVALIDATION_REQUEST_TIMEOUT) < 0) {
+            throw new IllegalArgumentException("invalidate request-timeout must be at least 310s");
+        }
         outOrderPrefix = hasText(outOrderPrefix) ? outOrderPrefix.trim() : nextOutOrderSn(Clock.systemDefaultZone());
         expectedCreateCodes = normalizeCodes(expectedCreateCodes);
         progressInterval = progressInterval == null || progressInterval.isNegative() ? DEFAULT_PROGRESS_INTERVAL : progressInterval;
@@ -138,6 +144,10 @@ public record A39SimulatorOptions(
     static A39SimulatorOptions parse(String[] args, Map<String, String> env, Clock clock) {
         Map<String, String> options = parseArgs(args);
         A39SimulatorMode mode = A39SimulatorMode.parse(optionPreservingBlank(options, env, "mode", "A39_MODE", "scenario"));
+        if (mode == A39SimulatorMode.INVALIDATE
+                && !hasText(option(options, env, "out-order-sn", "A39_OUT_ORDER_SN", null))) {
+            throw new IllegalArgumentException("invalidate requires an explicit existing out-order-sn");
+        }
         int callbackPort = integer(option(options, env, "callback-port", "A39_CALLBACK_PORT", String.valueOf(DEFAULT_CALLBACK_PORT)), "callback-port");
         String notifyFallback = mode == A39SimulatorMode.LOAD ? "" : "http://127.0.0.1:" + callbackPort + "/callback/order";
         String notifyUrl = mode == A39SimulatorMode.LOAD
@@ -175,7 +185,8 @@ public record A39SimulatorOptions(
                 mode,
                 integer(option(options, env, "concurrency", "A39_LOAD_CONCURRENCY", String.valueOf(DEFAULT_LOAD_CONCURRENCY)), "concurrency"),
                 totalOrders,
-                duration(option(options, env, "request-timeout", "A39_REQUEST_TIMEOUT", DEFAULT_REQUEST_TIMEOUT.toString()), "request-timeout"),
+                duration(option(options, env, "request-timeout", "A39_REQUEST_TIMEOUT",
+                        (mode == A39SimulatorMode.INVALIDATE ? INVALIDATION_REQUEST_TIMEOUT : DEFAULT_REQUEST_TIMEOUT).toString()), "request-timeout"),
                 option(options, env, "out-order-prefix", "A39_OUT_ORDER_PREFIX", nextOutOrderSn(clock)),
                 bool(option(options, env, "unique-accounts", "A39_UNIQUE_ACCOUNTS", "false")),
                 codes(optionPreservingBlank(options, env, "expected-create-codes", "A39_EXPECTED_CREATE_CODES", "200,510")),
@@ -214,10 +225,12 @@ public record A39SimulatorOptions(
                 A39 business simulator
 
                 Secret sources: prefer A39_APP_SECRET/A39_AES_KEY in config/a39-simulator.env; --app-secret/--aes-key are accepted for temporary local runs only.
+                V1.2 requires --base-url with a confirmed HTTPS endpoint; the historical HTTP default is rejected before sending.
+                aesKey is only required with --request-sm4 true; signing uses getToken.signKey.
                 Defaults: --base-url http://apitest.kalaiwang.com, --app-id A35cecjXS7lZ1W30NMN, --product-id 1011, --account 18186222336, --num 1, --product-type 1, --request-sm4 true
 
                 Common options:
-                  --mode scenario|load|supplier-mock
+                  --mode scenario|load|invalidate|supplier-mock
                   supplier-mock mode uses SupplierMockOptions; see --help --mode supplier-mock
                   --base-url URL
                   --app-id APP_ID
@@ -253,6 +266,12 @@ public record A39SimulatorOptions(
                   load mode uses blank notify_url and skips query/callback waiting.
                   --duration sets load window length (0 disables, use total-orders only).
                   --rate sets target create QPS (0 means saturate concurrency).
+
+                Invalidate mode (dev/test only):
+                  --mode invalidate --out-order-sn EXISTING_ORDER
+                  --request-timeout 310s (minimum)
+                  Sends invalid once with at least 310s request timeout; returns success or failure.
+                  Never creates an order, queries after failure, or retries invalid automatically.
 
                 Environment fallbacks:
                   A39_MODE A39_BASE_URL A39_APP_ID A39_APP_SECRET A39_AES_KEY A39_PRODUCT_ID A39_ACCOUNT

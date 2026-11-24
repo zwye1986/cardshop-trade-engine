@@ -1,4 +1,5 @@
 databaseChangeLog:
+  # 0024必须在原始通知表创建之后执行，include位于本文件末尾。
   - changeSet:
       id: 0000-d1-baseline
       author: cardshop
@@ -562,3 +563,247 @@ databaseChangeLog:
         - sql:
             sql: |
               SELECT 1
+
+  # V1.2首次实现的结构记录，商户级版本不再读写此表和订单绑定列；保留既有变更记录。
+  - changeSet:
+      id: 0018-v12-signing-credentials
+      author: codex
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE recharge_v12_signing_key (
+                key_id varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '签名密钥标识',
+                app_id varchar(128) COLLATE utf8mb4_bin NOT NULL COMMENT '商户应用ID',
+                org_code varchar(64) COLLATE utf8mb4_bin NOT NULL COMMENT '商户编码',
+                encrypted_sign_key varchar(256) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'AES-256-GCM加密签名密钥',
+                request_expires_at_ms bigint NOT NULL COMMENT '配对请求凭证到期毫秒时间戳',
+                revoked_at datetime(3) NULL COMMENT '密钥撤销时间',
+                created_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '密钥创建时间',
+                PRIMARY KEY (key_id),
+                KEY idx_v12_key_merchant (org_code, app_id)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='V1.2独立签名凭证';
+              ALTER TABLE recharge_order_ext
+                ADD COLUMN signing_key_id varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '' COMMENT '订单创建时绑定的签名密钥标识',
+                ADD INDEX idx_order_signing_key (signing_key_id);
+      # 已签发凭证和订单绑定不可在回滚时直接丢弃，回滚操作必须保留历史密钥及绑定。
+      rollback:
+        - sql:
+            sql: SELECT 1
+
+  # 商户级签名密钥：参见详细设计「V1.2 密钥存储实施约束」。开发/测试直接建表，不迁移旧数据。
+  - changeSet:
+      id: 0019-v12-merchant-signing-keys
+      author: codex
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE recharge_v12_merchant_key (
+                org_code varchar(64) COLLATE utf8mb4_bin NOT NULL COMMENT '商户编码',
+                current_key_id varchar(64) CHARACTER SET ascii COLLATE ascii_bin NULL COMMENT '商户当前签名密钥标识',
+                created_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
+                PRIMARY KEY (org_code)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='V1.2商户当前签名密钥指针';
+              CREATE TABLE recharge_v12_merchant_signing_key (
+                key_id varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '签名密钥标识',
+                org_code varchar(64) COLLATE utf8mb4_bin NOT NULL COMMENT '商户编码',
+                encrypted_sign_key varchar(256) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT 'AES-256-GCM加密签名密钥',
+                key_status varchar(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '密钥状态：CURRENT当前、RETIRED历史、REVOKED撤销',
+                created_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '密钥创建时间',
+                retired_at datetime(3) NULL COMMENT '密钥退役时间',
+                revoked_at datetime(3) NULL COMMENT '密钥撤销时间',
+                PRIMARY KEY (key_id),
+                KEY idx_v12_merchant_key_status (org_code, key_status)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='V1.2商户签名密钥版本';
+      # 当前/历史密钥用于正常回调重试；回滚应用不自动销毁密钥。
+      rollback:
+        - sql:
+            sql: SELECT 1
+
+  # 名创冻结批次与履约凭据：详细设计「名创 MINISO 专属协议实施约束（2026-10-17）」。
+  - changeSet:
+      id: 0020-miniso-fulfillment-receipts
+      author: codex
+      changes:
+        - sql:
+            sql: |
+              ALTER TABLE recharge_order_ext
+                ADD COLUMN supplier_batch_id varchar(64) NOT NULL DEFAULT '' COMMENT '供应商批次号快照';
+              CREATE TABLE recharge_miniso_receipt (
+                order_id varchar(100) COLLATE utf8mb4_bin NOT NULL COMMENT '平台订单号',
+                org_code varchar(64) COLLATE utf8mb4_bin NOT NULL COMMENT '商户编码',
+                batch_id int NOT NULL COMMENT '名创券批次号',
+                coupon_code varchar(128) COLLATE utf8mb4_bin NOT NULL COMMENT '名创券码',
+                phone varchar(64) COLLATE utf8mb4_bin NOT NULL COMMENT '充值手机号',
+                begin_time varchar(19) NOT NULL COMMENT '开始使用时间',
+                end_time varchar(19) NOT NULL COMMENT '结束使用时间',
+                coupon_status int NOT NULL COMMENT '名创券状态',
+                created_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '创建时间',
+                updated_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '更新时间',
+                PRIMARY KEY (order_id),
+                UNIQUE KEY uk_miniso_coupon (coupon_code),
+                KEY idx_miniso_receipt_merchant (org_code, order_id)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='名创直充履约凭据表';
+      # 回滚应用不得删除用于后续查单、作废、核销关联的业务凭据。
+      rollback:
+        - sql:
+            sql: SELECT 1
+
+  # 核销接收与恢复证据，参见详细设计9.5；回滚应用不删除业务记录。
+  - changeSet:
+      id: 0021-miniso-writeoff-events
+      author: codex
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE recharge_miniso_writeoff_event (
+                event_id varchar(80) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '核销事件唯一ID',
+                coupon_code varchar(128) COLLATE utf8mb4_bin NOT NULL COMMENT '名创券码',
+                use_time datetime NOT NULL COMMENT '核销时间',
+                order_id varchar(100) COLLATE utf8mb4_bin NULL COMMENT '平台订单号',
+                org_code varchar(64) COLLATE utf8mb4_bin NULL COMMENT '商户编码',
+                status varchar(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'INIT' COMMENT '处理状态',
+                retry_count int unsigned NOT NULL DEFAULT 0 COMMENT '重试次数',
+                next_retry_time datetime(3) NOT NULL COMMENT '下次处理时间',
+                last_error varchar(128) NOT NULL DEFAULT '' COMMENT '最近处理错误',
+                version bigint unsigned NOT NULL DEFAULT 0 COMMENT '记录版本号',
+                received_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '接收时间',
+                processed_at datetime(3) NULL COMMENT '处理完成时间',
+                updated_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+                  ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '更新时间',
+                PRIMARY KEY (event_id),
+                UNIQUE KEY uk_miniso_writeoff_coupon (coupon_code),
+                KEY idx_miniso_writeoff_due (status, next_retry_time, received_at, event_id),
+                KEY idx_miniso_writeoff_order (org_code, order_id)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='名创核销接收事件表';
+
+              ALTER TABLE recharge_miniso_receipt
+                ADD COLUMN use_time datetime NULL COMMENT '核销时间';
+      rollback:
+        - sql:
+            sql: SELECT 1
+
+  # 交行订单与券状态分离，保留首次可信作废时间；参见详细设计9.6。
+  - changeSet:
+      id: 0022-bocom-voucher-state
+      author: codex
+      changes:
+        - sql:
+            sql: |
+              ALTER TABLE recharge_order_ext
+                ADD COLUMN voucher_use_state varchar(1) NOT NULL DEFAULT '' COMMENT '交行券状态',
+                ADD COLUMN voucher_use_time datetime NULL COMMENT '核销时间',
+                ADD COLUMN voucher_invalid_time datetime NULL COMMENT '作废完成时间';
+      # 不删除已生成的业务事实，也不猜测历史CANCELLED记录的时间。
+      rollback:
+        - sql:
+            sql: SELECT 1
+
+  # 共库桥接唯一发布入口，参见 docs/交行直充业务系统详细设计.md「9.8 名创单入口、共库核销分流」。
+  # 已存在的结构（包括上次DDL中断的部分结构）需核查后前向修复，禁止MARK_RAN掩盖不兼容。
+  - changeSet:
+      id: 0023-miniso-shared-callback-bridge
+      author: codex
+      preConditions:
+        - onFail: HALT
+        - onError: HALT
+        - tableExists:
+            tableName: recharge_order_ext
+        - not:
+            tableExists:
+              tableName: mc_miniso_callback_inbox
+        - not:
+            tableExists:
+              tableName: mc_miniso_legacy_notify_task
+        - not:
+            tableExists:
+              tableName: mc_miniso_coupon_guard
+        - not:
+            columnExists:
+              tableName: recharge_order_ext
+              columnName: balance_release_authorized_at
+        - not:
+            columnExists:
+              tableName: recharge_order_ext
+              columnName: balance_release_event_id
+        - not:
+            columnExists:
+              tableName: recharge_order_ext
+              columnName: balance_release_amount
+      changes:
+        - sql:
+            stripComments: false
+            sql: |
+              CREATE TABLE mc_miniso_callback_inbox (
+                event_id varchar(96) NOT NULL COMMENT '核销事件编号',
+                coupon_code varchar(128) COLLATE utf8mb4_bin NOT NULL COMMENT '名创券码',
+                use_time datetime NOT NULL COMMENT '核销时间',
+                status varchar(32) NOT NULL DEFAULT 'INIT' COMMENT '接收事件状态',
+                route_target varchar(16) NULL COMMENT '可信处理归属',
+                order_id varchar(100) COLLATE utf8mb4_bin NULL COMMENT '可信平台订单号',
+                org_code varchar(64) NULL COMMENT '可信商户编码',
+                retry_count int NOT NULL DEFAULT 0 COMMENT '失败处理次数',
+                next_retry_time datetime(3) NOT NULL COMMENT '下次处理时间',
+                lock_owner varchar(128) NULL COMMENT '任务租约持有者',
+                locked_until datetime(3) NULL COMMENT '任务租约截止时间',
+                version bigint NOT NULL DEFAULT 1 COMMENT '事件版本',
+                last_error varchar(500) NULL COMMENT '脱敏失败摘要',
+                received_at datetime(3) NOT NULL COMMENT '首次接收时间',
+                routed_at datetime(3) NULL COMMENT '归属处理完成时间',
+                updated_at datetime(3) NOT NULL COMMENT '更新时间',
+                PRIMARY KEY (event_id),
+                UNIQUE KEY uk_miniso_inbox_coupon (coupon_code),
+                KEY idx_miniso_inbox_due (status, next_retry_time),
+                KEY idx_miniso_inbox_lease (status, locked_until),
+                KEY idx_miniso_inbox_order (order_id),
+                KEY idx_miniso_inbox_org (org_code)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='名创共享核销接收表';
+
+              CREATE TABLE mc_miniso_legacy_notify_task (
+                task_id varchar(96) NOT NULL COMMENT '任务编号',
+                event_id varchar(96) NOT NULL COMMENT '核销事件编号',
+                order_id varchar(100) COLLATE utf8mb4_bin NOT NULL COMMENT '平台订单号',
+                org_code varchar(64) NOT NULL COMMENT '商户编码',
+                notify_url varchar(1024) NOT NULL COMMENT '核销通知地址',
+                payload longtext NOT NULL COMMENT '冻结通知报文',
+                status varchar(32) NOT NULL DEFAULT 'INIT' COMMENT '通知任务状态',
+                retry_count int NOT NULL DEFAULT 0 COMMENT '失败处理次数',
+                max_retry_count int NOT NULL DEFAULT 10 COMMENT '最大失败处理次数',
+                next_retry_time datetime(3) NOT NULL COMMENT '下次发送时间',
+                lock_owner varchar(128) NULL COMMENT '任务租约持有者',
+                locked_until datetime(3) NULL COMMENT '任务租约截止时间',
+                version bigint NOT NULL DEFAULT 1 COMMENT '任务版本',
+                last_error varchar(500) NULL COMMENT '脱敏失败摘要',
+                created_at datetime(3) NOT NULL COMMENT '创建时间',
+                updated_at datetime(3) NOT NULL COMMENT '更新时间',
+                PRIMARY KEY (task_id),
+                UNIQUE KEY uk_miniso_legacy_notify_event (event_id),
+                KEY idx_miniso_legacy_notify_due (status, next_retry_time),
+                KEY idx_miniso_legacy_notify_lease (status, locked_until)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='名创旧核销通知任务表';
+
+              CREATE TABLE mc_miniso_coupon_guard (
+                coupon_code varchar(128) COLLATE utf8mb4_bin NOT NULL COMMENT '名创券码',
+                created_at datetime(3) NOT NULL COMMENT '创建时间',
+                PRIMARY KEY (coupon_code)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='名创券码事务互斥表';
+
+              ALTER TABLE recharge_order_ext
+                ADD COLUMN balance_release_authorized_at datetime(3) NULL COMMENT '余额释放授权时间',
+                ADD COLUMN balance_release_event_id varchar(100) NULL COMMENT '余额释放授权事件编号',
+                ADD COLUMN balance_release_amount bigint NULL COMMENT '余额释放授权金额，单位分';
+      # 回滚应用保留已认证证据、冻结通知和资金授权；不得清表或回填历史终态的授权。
+      rollback:
+        - sql:
+            sql: SELECT 1
+
+  - include:
+      file: 0024-bocom-notify.yaml
+      relativeToChangelogFile: true
+
+  - include:
+      file: 0025-miniso-no-release-decision.yaml
+      relativeToChangelogFile: true
+
+  - include:
+      file: 0027-admin-order-route.yaml
+      relativeToChangelogFile: true

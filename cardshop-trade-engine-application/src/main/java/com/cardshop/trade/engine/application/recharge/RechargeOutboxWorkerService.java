@@ -26,8 +26,9 @@ import org.slf4j.LoggerFactory;
  * <p>参见 {@code docs/交行直充业务系统详细设计.md}「9.1 派单 Outbox」、
  * 「9.3 作废设计」和「9.4 回调设计」。本服务只扫描履约事件
  * （{@code SUPPLIER_DISPATCH}/{@code SUPPLIER_QUERY}/{@code INVALID_ORDER}），不处理
- * {@code BALANCE_DELTA_FLUSH}；余额释放只通过 {@link BalanceDeltaFlushOutboxPort} 写入
- * {@code recharge_balance_delta_outbox}（详细设计「9.2 余额 Delta 刷账 Outbox」）。
+ * {@code BALANCE_DELTA_FLUSH}；非MINISO释放经 {@link BalanceDeltaFlushOutboxPort} 写入delta（9.2），
+ * MINISO先恢复持久授权，再经 {@link RechargeFulfillmentOrderPort#completeMinisoBalanceRelease}
+ * 原子提交delta及释放标记（9.8），不使用独立writer分步收尾。
  * 具体 MySQL、Redis 和 HTTP 实现都在基础设施层。
  */
 public class RechargeOutboxWorkerService {
@@ -46,16 +47,25 @@ public class RechargeOutboxWorkerService {
     private static final int MAX_PARALLELISM = 32;
     private static final int MAX_SCAN_LIMIT = 1000;
     private static final char ACCOUNT_KEY_SEPARATOR = '\0';
+    private static final String MINISO_CHANNEL = "MINISO";
+    private static final String RELEASE_TYPE = "RELEASE";
+    private static final String MINISO_INVALID_QUERY_OPERATION = "INVALID_QUERY";
+
+    private final java.util.function.Supplier<MinisoWriteOffProtection> minisoWriteOffProtection;
+    private final com.cardshop.trade.engine.application.logging.LogStormGuard errorLogs =
+            com.cardshop.trade.engine.application.logging.LogStormGuard.defaultGuard();
 
     private final RechargeOutboxPort outboxPort;
     private final RechargeFulfillmentOrderPort orderPort;
     private final RechargeSupplierGatewayPort supplierGatewayPort;
     private final SupplierQueryOutboxPort supplierQueryOutboxPort;
     private final DirectRechargeFrequencyPort frequencyPort;
-    private final BalanceDeltaFlushOutboxPort balanceDeltaFlushOutboxPort;
+    // MINISO授权恢复必须使用冻结许可锁外释放；普通资金入口仍处理其他渠道。参见详细设计9.8。
     private final BalanceReservationReleasePort balanceReservationReleasePort;
+    private final RechargeOrderFundsPort orderFunds;
     private final RechargeNotifyTaskPort notifyTaskPort;
     private final MerchantNotifyPayloadSigner notifyPayloadSigner;
+    private final MerchantNotifyPreparationService notifyPreparation;
     private final RechargeDispatchTimerPort dispatchTimerPort;
     private final Clock clock;
     private final RechargeOutboxWorkerSettings settings;
@@ -163,18 +173,80 @@ public class RechargeOutboxWorkerService {
             RechargeDispatchTimerPort dispatchTimerPort,
             Clock clock,
             RechargeOutboxWorkerSettings settings) {
+        this(
+                outboxPort,
+                orderPort,
+                supplierGatewayPort,
+                supplierQueryOutboxPort,
+                frequencyPort,
+                balanceDeltaFlushOutboxPort,
+                balanceReservationReleasePort,
+                notifyTaskPort,
+                notifyPayloadSigner,
+                dispatchTimerPort,
+                clock,
+                settings,
+                () -> null);
+    }
+
+    public RechargeOutboxWorkerService(
+            RechargeOutboxPort outboxPort,
+            RechargeFulfillmentOrderPort orderPort,
+            RechargeSupplierGatewayPort supplierGatewayPort,
+            SupplierQueryOutboxPort supplierQueryOutboxPort,
+            DirectRechargeFrequencyPort frequencyPort,
+            BalanceDeltaFlushOutboxPort balanceDeltaFlushOutboxPort,
+            BalanceReservationReleasePort balanceReservationReleasePort,
+            RechargeNotifyTaskPort notifyTaskPort,
+            MerchantNotifyPayloadSigner notifyPayloadSigner,
+            RechargeDispatchTimerPort dispatchTimerPort,
+            Clock clock,
+            RechargeOutboxWorkerSettings settings,
+            java.util.function.Supplier<MinisoWriteOffProtection> minisoWriteOffProtection) {
+        this(outboxPort,orderPort,supplierGatewayPort,supplierQueryOutboxPort,frequencyPort,balanceDeltaFlushOutboxPort,
+                balanceReservationReleasePort,notifyTaskPort,notifyPayloadSigner,dispatchTimerPort,clock,settings,
+                minisoWriteOffProtection,null);
+    }
+
+    /** 银行任务统一准备，旧构造入口保持直连；参见详细设计「交行 2104 通知实施细化」。 */
+    public RechargeOutboxWorkerService(RechargeOutboxPort outboxPort,RechargeFulfillmentOrderPort orderPort,
+            RechargeSupplierGatewayPort supplierGatewayPort,SupplierQueryOutboxPort supplierQueryOutboxPort,
+            DirectRechargeFrequencyPort frequencyPort,BalanceDeltaFlushOutboxPort balanceDeltaFlushOutboxPort,
+            BalanceReservationReleasePort balanceReservationReleasePort,RechargeNotifyTaskPort notifyTaskPort,
+            MerchantNotifyPayloadSigner notifyPayloadSigner,RechargeDispatchTimerPort dispatchTimerPort,
+            Clock clock,RechargeOutboxWorkerSettings settings,
+            java.util.function.Supplier<MinisoWriteOffProtection> minisoWriteOffProtection,
+            MerchantNotifyPreparationService notifyPreparation) {
+        this(outboxPort, orderPort, supplierGatewayPort, supplierQueryOutboxPort, frequencyPort,
+                balanceDeltaFlushOutboxPort, balanceReservationReleasePort, notifyTaskPort, notifyPayloadSigner,
+                dispatchTimerPort, clock, settings, minisoWriteOffProtection, notifyPreparation, null);
+    }
+
+    /** 运行时必须传入带持久资格校验及事务收尾的资金端口；参见详细设计独立资金协议。 */
+    public RechargeOutboxWorkerService(RechargeOutboxPort outboxPort, RechargeFulfillmentOrderPort orderPort,
+            RechargeSupplierGatewayPort supplierGatewayPort, SupplierQueryOutboxPort supplierQueryOutboxPort,
+            DirectRechargeFrequencyPort frequencyPort, BalanceDeltaFlushOutboxPort balanceDeltaFlushOutboxPort,
+            BalanceReservationReleasePort balanceReservationReleasePort, RechargeNotifyTaskPort notifyTaskPort,
+            MerchantNotifyPayloadSigner notifyPayloadSigner, RechargeDispatchTimerPort dispatchTimerPort,
+            Clock clock, RechargeOutboxWorkerSettings settings,
+            java.util.function.Supplier<MinisoWriteOffProtection> minisoWriteOffProtection,
+            MerchantNotifyPreparationService notifyPreparation, RechargeOrderFundsPort orderFunds) {
+        this.minisoWriteOffProtection = Objects.requireNonNull(minisoWriteOffProtection);
         this.outboxPort = Objects.requireNonNull(outboxPort, "outboxPort must not be null");
         this.orderPort = Objects.requireNonNull(orderPort, "orderPort must not be null");
         this.supplierGatewayPort = Objects.requireNonNull(supplierGatewayPort, "supplierGatewayPort must not be null");
         this.supplierQueryOutboxPort = Objects.requireNonNull(
                 supplierQueryOutboxPort, "supplierQueryOutboxPort must not be null");
         this.frequencyPort = Objects.requireNonNull(frequencyPort, "frequencyPort must not be null");
-        this.balanceDeltaFlushOutboxPort = Objects.requireNonNull(
-                balanceDeltaFlushOutboxPort, "balanceDeltaFlushOutboxPort must not be null");
-        this.balanceReservationReleasePort = Objects.requireNonNull(
-                balanceReservationReleasePort, "balanceReservationReleasePort must not be null");
+        this.balanceReservationReleasePort = Objects.requireNonNull(balanceReservationReleasePort);
+        this.orderFunds = orderFunds == null
+                ? new RechargeOrderFundsService(balanceReservationReleasePort, orderPort, balanceDeltaFlushOutboxPort)
+                : orderFunds;
         this.notifyTaskPort = Objects.requireNonNull(notifyTaskPort, "notifyTaskPort must not be null");
         this.notifyPayloadSigner = Objects.requireNonNull(notifyPayloadSigner, "notifyPayloadSigner must not be null");
+        this.notifyPreparation = notifyPreparation == null
+                ? new MerchantNotifyPreparationService(MerchantNotifyRoutePort.directOnly(),notifyPayloadSigner,null,clock)
+                : notifyPreparation;
         this.dispatchTimerPort = Objects.requireNonNull(dispatchTimerPort, "dispatchTimerPort must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.settings = Objects.requireNonNull(settings, "settings must not be null");
@@ -279,12 +351,33 @@ public class RechargeOutboxWorkerService {
             String eventId,
             OutboxEventType eventType,
             String workerId) {
+        return processEvent(eventId, eventType, workerId, null, ignored -> true);
+    }
+
+    /** HTTP只推进受理时选定的一轮，成功回调早于任何回包持久化；参见详细设计9.3.3、9.3.7。 */
+    public RechargeOutboxBatchResult.Outcome processInvalidationEvent(String eventId, long attemptNo,
+            String workerId, java.util.function.Predicate<InvalidationAttempt> onResult) {
+        return processEvent(eventId, OutboxEventType.INVALID_ORDER, workerId, attemptNo, onResult);
+    }
+
+    private RechargeOutboxBatchResult.Outcome processEvent(String eventId, OutboxEventType eventType,
+            String workerId, Long attemptNo, java.util.function.Predicate<InvalidationAttempt> onResult) {
         Objects.requireNonNull(eventType, "eventType must not be null");
         Optional<RechargeOutboxEvent> maybeEvent = outboxPort.findDueByEventId(eventId, eventType);
         if (maybeEvent.isEmpty()) {
+            // 参见详细设计「9.1 派单 Outbox」：秒精度存储可能晚于首次唤醒，按持久 due 续排而非丢弃。
+            Optional<Duration> retryDelay = outboxPort.findPendingRetryDelay(eventId, eventType);
+            if (retryDelay.isPresent()) {
+                scheduleOutboxTimer(eventId, eventType, retryDelay.get());
+                log.debug("供应商履约timer提前唤醒后续排 eventId={}, eventType={}, delay={}",
+                        eventId, eventType, retryDelay.get());
+                return RechargeOutboxBatchResult.Outcome.DEFERRED;
+            }
             return RechargeOutboxBatchResult.Outcome.SKIPPED;
         }
         RechargeOutboxEvent event = maybeEvent.get();
+        if (attemptNo != null && (event.invalidationAttempt() == null
+                || event.invalidationAttempt().number() != attemptNo)) return RechargeOutboxBatchResult.Outcome.SKIPPED;
         if (event.retryExhausted()) {
             outboxPort.markManualRequired(event, retryExhaustedMessage(event));
             return RechargeOutboxBatchResult.Outcome.FAILED;
@@ -311,7 +404,7 @@ public class RechargeOutboxWorkerService {
          * 同账号限频预检；claim 成功后必须重新读取订单事实，避免订单在预检和抢占之间已由查单、人工或重复
          * worker 推进终态时继续使用旧快照调用供应商。
          */
-        return handleClaimed(claimedEvent, loadOrder(claimedEvent));
+        return handleClaimed(claimedEvent, loadOrder(claimedEvent), onResult);
     }
 
     /**
@@ -452,7 +545,42 @@ public class RechargeOutboxWorkerService {
     private record FairSelectResult(List<RechargeOutboxEvent> selected, int deferredCount) {}
 
     private RechargeOutboxBatchResult.Outcome handleClaimed(RechargeOutboxEvent event, RechargeFulfillmentOrder order) {
+        return handleClaimed(event, order, ignored -> true);
+    }
+
+    private RechargeOutboxBatchResult.Outcome handleClaimed(RechargeOutboxEvent event, RechargeFulfillmentOrder order,
+            java.util.function.Predicate<InvalidationAttempt> onResult) {
         try {
+            if (event.eventType() == OutboxEventType.INVALID_ORDER && event.invalidationAttempt() != null) {
+                return handleSynchronousInvalidation(event, order, onResult);
+            }
+            if (isMiniso(order) && (event.eventType() == OutboxEventType.SUPPLIER_DISPATCH
+                    || event.eventType() == OutboxEventType.SUPPLIER_QUERY
+                    || event.eventType() == OutboxEventType.INVALID_ORDER)) {
+                // 三类任务先恢复已提交许可，不受迟到核销影响；即使标记已清也须核对delta。参见详细设计9.8。
+                var authorization = orderPort.findMinisoReleaseAuthorization(order.orderId());
+                if (authorization.isPresent()) {
+                    // 许可可能在初始快照后才提交；重新读取稳定终态及原作废时间，避免误发失败通知。
+                    var authorizedOrder = orderPort.findByOrderId(order.orderId())
+                            .orElseThrow(() -> new MinisoWriteOffException(MinisoWriteOffException.Reason.OWNERSHIP_CONFLICT));
+                    return completeAuthorizedMinisoRelease(event, authorizedOrder, authorization.get());
+                }
+                if (orderPort.isMinisoTerminalNoReleaseRequired(order.orderId())) {
+                    // empty授权本身不构成证明；只有主库完整无需释放裁决允许通知收尾，参见详细设计9.8。
+                    var terminalOrder = orderPort.findByOrderId(order.orderId())
+                            .orElseThrow(() -> new MinisoWriteOffException(MinisoWriteOffException.Reason.OWNERSHIP_CONFLICT));
+                    return completeMinisoTerminalTask(event, terminalOrder);
+                }
+                if (order.cancelled() || order.orderStatus() == ORDER_STATUS_FAILED
+                        || order.orderStatus() == LegacyOrderStatusCode.REFUNDED.code()
+                        || FulfillmentDispatchStatus.FAILED.name().equals(order.dispatchStatus())) {
+                    // 历史终态不能补认许可，也不能落入普通非派单分支提前SUCCESS。
+                    if (!blockedByMinisoRedemption(event, order)) {
+                        outboxPort.markManualRequired(event, "RELEASE_AUTHORIZATION_INCONSISTENT");
+                    }
+                    return RechargeOutboxBatchResult.Outcome.FAILED;
+                }
+            }
             return switch (event.eventType()) {
                 case SUPPLIER_DISPATCH -> handleSupplierDispatch(event, order);
                 case SUPPLIER_QUERY -> handleSupplierQuery(event, order);
@@ -464,9 +592,49 @@ public class RechargeOutboxWorkerService {
                 }
             };
         } catch (Exception ex) {
-            log.error("outbox事件处理异常 eventId={}, eventType={}, orderId={}",
-                    event.eventId(), event.eventType(), event.orderId(), ex);
+            // 高频重试按类别采样，保留安全分类栈；参见详细设计9.5及日志风暴防护。
+            if (errorLogs.shouldLog("outbox.handle." + ex.getClass().getSimpleName()).shouldLog()) {
+                log.error("outbox事件处理异常 eventId={}, eventType={}, orderId={}, orgCode={}",
+                    event.eventId(), event.eventType(), event.orderId(), event.orgCode(), ex);
+            }
+            if (event.eventType() == OutboxEventType.INVALID_ORDER && event.invalidationAttempt() != null) {
+                // 成功回调已发布时不覆盖；持久SUCCESS也不改UNKNOWN，原任务仅恢复本地收尾（9.3.5）。
+                var port = (com.cardshop.trade.engine.application.v1.InvalidRechargeOrderOutboxPort) outboxPort;
+                var state = port.findInvalidOrder(event.orgCode(), event.outOrderSn(), event.invalidationAttempt().number());
+                if (state.isPresent() && state.get().status() == RechargeOrderInvalidationState.Status.COMPLETED) {
+                    if (ex instanceof MinisoWriteOffException conflict
+                            && (conflict.reason() == MinisoWriteOffException.Reason.REDEEM_VOID_CONFLICT
+                            || conflict.reason() == MinisoWriteOffException.Reason.RELEASE_AUTHORIZATION_INCONSISTENT
+                            || conflict.reason() == MinisoWriteOffException.Reason.RELEASE_TERMINAL_CONFLICT
+                            || conflict.reason() == MinisoWriteOffException.Reason.RELEASE_EVIDENCE_MISSING)) {
+                        // 已核销或资金证据冲突不能靠重试修复；保留远端成功，停止退款并转人工（9.3.5）。
+                        outboxPort.markManualRequired(event, conflict.getMessage());
+                    } else {
+                        markFailedOrManualRequired(event, "INVALIDATION_LOCAL_CLEANUP_FAILED", settings.retryBackoff());
+                    }
+                } else {
+                    var unknown = event.invalidationAttempt().finish(InvalidationAttempt.Result.UNKNOWN, clock.millis(), null);
+                    onResult.test(unknown);
+                    port.completeInvalidation(event, unknown);
+                }
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+            if (ex instanceof MinisoWriteOffException conflict
+                    && conflict.reason() == MinisoWriteOffException.Reason.REDEEM_VOID_CONFLICT) {
+                blockedByMinisoRedemption(event, order);
+                outboxPort.markManualRequired(event, conflict.getMessage());
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+            if (ex instanceof MinisoWriteOffException conflict
+                    && (conflict.reason() == MinisoWriteOffException.Reason.RELEASE_AUTHORIZATION_INCONSISTENT
+                    || conflict.reason() == MinisoWriteOffException.Reason.RELEASE_TERMINAL_CONFLICT
+                    || conflict.reason() == MinisoWriteOffException.Reason.RELEASE_EVIDENCE_MISSING)) {
+                outboxPort.markManualRequired(event, conflict.getMessage());
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+            // MINISO异常保留当前任务；下一轮先查许可，再凭已有调用流水转查单，不能丢失资金恢复载体（9.8）。
             if (event.eventType() == OutboxEventType.SUPPLIER_DISPATCH
+                    && !isMiniso(order)
                     && recoverDispatchExceptionByQuery(event, order, ex)) {
                 return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
             }
@@ -481,9 +649,14 @@ public class RechargeOutboxWorkerService {
             markFailedOrManualRequired(event, "order not found for dispatch", settings.retryBackoff());
             return RechargeOutboxBatchResult.Outcome.FAILED;
         }
+        // 作废属于券终态，任何旧派单事件恢复均不能重派或误发订单失败通知；参见详细设计9.6。
+        if (order.cancelled()) return handleInvalidOrder(event, order);
         if (!order.dispatchable()) {
-            if (order.terminalFailureAwaitingBalanceRelease()) {
+            if (order.terminalBalanceReleasePending()) {
                 return completeTerminalBalanceRelease(event, order, "供应商失败终态补偿释放预扣");
+            }
+            if (order.orderStatus() == ORDER_STATUS_SUCCESS) {
+                return completeSuccessfulOrder(event, order);
             }
             if (order.orderStatus() == ORDER_STATUS_SUPPLIER_ACCEPTED) {
                 /*
@@ -613,12 +786,8 @@ public class RechargeOutboxWorkerService {
                         flowId,
                         null,
                         null,
-                        "供应商充值成功"));
-                createOrderStatusNotifyTask(order, LegacyOrderStatusCode.SUCCESS);
-                frequencyPort.releaseIfOwned(
-                        order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
-                outboxPort.markSuccess(event);
-                return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
+                        "供应商充值成功").withMinisoReceipt(response.minisoReceipt()));
+                return completeSuccessfulOrder(event, order);
             }
             case PROCESSING -> {
                 orderPort.updateFulfillmentStatus(new OrderFulfillmentStatusUpdate(
@@ -635,12 +804,7 @@ public class RechargeOutboxWorkerService {
                 return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
             }
             case FAILED -> {
-                return finishDispatchFailure(
-                        event,
-                        order,
-                        flowId,
-                        response.responseCode(),
-                        response.responseMessage());
+                return finishDispatchFailure(event, order, flowId, response);
             }
             case RETRYABLE_FAILED -> {
                 /*
@@ -669,19 +833,45 @@ public class RechargeOutboxWorkerService {
             RechargeOutboxEvent event,
             RechargeFulfillmentOrder order,
             Long flowId,
-            String failCode,
-            String failReason) {
-        orderPort.updateFulfillmentStatus(new OrderFulfillmentStatusUpdate(
+            SupplierGatewayResponse response) {
+        String failReason = response.responseMessage();
+        var update = new OrderFulfillmentStatusUpdate(
                 order.orderId(),
                 FulfillmentDispatchStatus.FAILED,
                 ORDER_STATUS_FAILED,
                 DATA_STATUS_PROCESSED,
                 flowId,
-                failCode,
+                response.responseCode(),
                 failReason,
-                failReason));
+                failReason).withMinisoReceipt(response.minisoReceipt());
+        if (isMiniso(order)) {
+            Optional<MinisoBalanceReleaseAuthorization> authorization;
+            try {
+                // 以事务内已锁凭据为准，不要求本次响应重复携带已有证据；FAILED本身不是未发券证明（9.8）。
+                authorization = orderPort.authorizeMinisoTerminalRelease(update, event.eventId());
+            } catch (MinisoWriteOffException ex) {
+                if (ex.reason() != MinisoWriteOffException.Reason.RECEIPT_PENDING
+                        && ex.reason() != MinisoWriteOffException.Reason.RELEASE_EVIDENCE_MISSING) throw ex;
+                // 缺少可退款证据属于预期降级；高频查单采样warn，保留分类栈与定位字段，不记录响应原文。
+                if (errorLogs.shouldLog("outbox.miniso.release-evidence").shouldLog()) {
+                    log.warn("名创失败结果缺少释放证据 eventId={}, orderId={}, orgCode={}",
+                            event.eventId(), order.orderId(), order.orgCode(), ex);
+                }
+                if (event.eventType() == OutboxEventType.SUPPLIER_DISPATCH) {
+                    return recoverDispatchUnknownByQuery(event, order, new SupplierFlowSnapshot(flowId, "fail"),
+                            "名创失败结果缺少可信凭据，转原订单号查单");
+                }
+                markSupplierQueryFailedOrManualRequired(event, "MINISO_RELEASE_EVIDENCE_PENDING");
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+            if (authorization.isPresent() && !releaseAuthorizedMinisoBalance(event, authorization.get(), failReason)) {
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+        } else {
+            orderPort.updateFulfillmentStatus(update);
+        }
         createOrderStatusNotifyTask(order, LegacyOrderStatusCode.FAILED);
-        if (!releaseBalanceReservationAndEnqueueDelta(event, order, failReason)) {
+        if (!isMiniso(order) && !releaseBalanceReservationAndEnqueueDelta(event, order, failReason)) {
             frequencyPort.releaseIfOwned(
                     order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
             return RechargeOutboxBatchResult.Outcome.FAILED;
@@ -705,7 +895,9 @@ public class RechargeOutboxWorkerService {
             markFailedOrManualRequired(event, "order not found for supplier query", settings.retryBackoff());
             return RechargeOutboxBatchResult.Outcome.FAILED;
         }
-        if (order.terminalFailureAwaitingBalanceRelease()) {
+        // CANCELLED订单仍为12，必须先于失败资金补偿分支识别；参见详细设计9.6。
+        if (order.cancelled()) return handleInvalidOrder(event, order);
+        if (order.terminalBalanceReleasePending()) {
             createOrderStatusNotifyTask(order, LegacyOrderStatusCode.FAILED);
             return completeTerminalBalanceRelease(event, order, "供应商查单终态补偿释放预扣");
         }
@@ -718,11 +910,7 @@ public class RechargeOutboxWorkerService {
         }
         if (order.orderStatus() == ORDER_STATUS_SUCCESS) {
             // 终态已写入但回调或 outbox 成功回写可能尚未完成，依赖 notify task/event_id 幂等重放副作用。
-            createOrderStatusNotifyTask(order, LegacyOrderStatusCode.SUCCESS);
-            frequencyPort.releaseIfOwned(
-                    order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
-            outboxPort.markSuccess(event);
-            return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
+            return completeSuccessfulOrder(event, order);
         }
         if (order.orderStatus() != ORDER_STATUS_SUPPLIER_ACCEPTED) {
             // 订单已经由其他重试或人工流程推进终态，当前查单事件只需关闭，不能重复调用供应商。
@@ -759,33 +947,11 @@ public class RechargeOutboxWorkerService {
                         flowId,
                         response.responseCode(),
                         null,
-                        "供应商查单确认成功"));
-                createOrderStatusNotifyTask(order, LegacyOrderStatusCode.SUCCESS);
-                frequencyPort.releaseIfOwned(
-                        order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
-                outboxPort.markSuccess(event);
-                return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
+                        "供应商查单确认成功").withMinisoReceipt(response.minisoReceipt()));
+                return completeSuccessfulOrder(event, order);
             }
             case FAILED -> {
-                orderPort.updateFulfillmentStatus(new OrderFulfillmentStatusUpdate(
-                        order.orderId(),
-                        FulfillmentDispatchStatus.FAILED,
-                        ORDER_STATUS_FAILED,
-                        DATA_STATUS_PROCESSED,
-                        flowId,
-                        response.responseCode(),
-                        response.responseMessage(),
-                        response.responseMessage()));
-                createOrderStatusNotifyTask(order, LegacyOrderStatusCode.FAILED);
-                if (!releaseBalanceReservationAndEnqueueDelta(event, order, response.responseMessage())) {
-                    frequencyPort.releaseIfOwned(
-                            order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
-                    return RechargeOutboxBatchResult.Outcome.FAILED;
-                }
-                frequencyPort.releaseIfOwned(
-                        order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
-                outboxPort.markSuccess(event);
-                return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
+                return finishDispatchFailure(event, order, flowId, response);
             }
             case PROCESSING -> {
                 orderPort.updateFulfillmentStatus(new OrderFulfillmentStatusUpdate(
@@ -808,37 +974,182 @@ public class RechargeOutboxWorkerService {
         }
     }
 
+    /** 新轮次合同不进入旧queryOnly恢复；失败只审计，成功才能恢复本地资金，参见详细设计9.3.5—9.3.7。 */
+    private RechargeOutboxBatchResult.Outcome handleSynchronousInvalidation(RechargeOutboxEvent event,
+            RechargeFulfillmentOrder order, java.util.function.Predicate<InvalidationAttempt> onResult) {
+        var port = (com.cardshop.trade.engine.application.v1.InvalidRechargeOrderOutboxPort) outboxPort;
+        var attempt = event.invalidationAttempt();
+        if (attempt.result() == InvalidationAttempt.Result.SUCCESS) {
+            onResult.test(attempt);
+            return finishConfirmedInvalidation(event, order, attempt,
+                    isMiniso(order) ? port.findInvalidationReceipt(event.orgCode(), event.orderId()).orElseThrow(
+                            () -> new IllegalStateException("INVALIDATION_RECEIPT_MISSING")) : null);
+        }
+        if (attempt.result() != InvalidationAttempt.Result.PENDING) {
+            onResult.test(attempt);
+            outboxPort.markManualRequired(event, "INVALIDATION_FAILURE_AUDIT_ONLY");
+            return RechargeOutboxBatchResult.Outcome.FAILED;
+        }
+        if (order == null || clock.millis() >= attempt.deadlineEpochMs()
+                || order.orderStatus() != ORDER_STATUS_SUCCESS) {
+            var unknown = attempt.finish(InvalidationAttempt.Result.UNKNOWN, clock.millis(), null);
+            onResult.test(unknown);
+            port.completeInvalidation(event, unknown);
+            return RechargeOutboxBatchResult.Outcome.FAILED;
+        }
+        var started = port.startInvalidationCall(event, new SupplierFlowStartCommand(order.orderId(), order.outOrderSn(),
+                order.supplierChannel(), "new", "同步作废调用", attempt.supplierRequestId(),
+                Map.of("supplier_request_id", attempt.supplierRequestId(), "operation", OutboxEventType.INVALID_ORDER.name(),
+                        "attempt_no", attempt.number(), "started_at", clock.millis())));
+        if (started.isEmpty()) {
+            var unknown = attempt.finish(InvalidationAttempt.Result.UNKNOWN, clock.millis(), null);
+            onResult.test(unknown);
+            port.completeInvalidation(event, unknown);
+            return RechargeOutboxBatchResult.Outcome.FAILED;
+        }
+        long flowId = started.orElseThrow();
+        var response = supplierGatewayPort.invalid(new SupplierInvalidGatewayRequest(attempt.supplierRequestId(),
+                order.orderId(), order.outOrderSn(), order.orgCode(), order.account(), order.supplierChannel(),
+                Map.of("outbox_payload", event.payload()), false));
+        var outcome = switch (response.status()) {
+            case SUCCESS -> InvalidationAttempt.Result.SUCCESS;
+            case FAILED -> InvalidationAttempt.Result.REJECTED;
+            case PROCESSING, RETRYABLE_FAILED -> InvalidationAttempt.Result.UNKNOWN;
+        };
+        if (clock.millis() >= attempt.deadlineEpochMs()) outcome = InvalidationAttempt.Result.UNKNOWN;
+        var result = attempt.finish(outcome, clock.millis(), flowId);
+        // 回调只做请求局部原子发布；先交付200，流水/结果/资金的阻塞不得延迟银行响应（9.3.3）。
+        // 单个HTTP断开不是整轮失败；轮次只受持久截止约束，参见详细设计9.3.7。
+        onResult.test(result);
+        if (result.result() == InvalidationAttempt.Result.SUCCESS) {
+            boolean saved;
+            try {
+                saved = port.completeInvalidation(event, result);
+            } finally {
+                // 成功结果保存失败也尽量留下原回包；失败继续抛至采样边界，不伪装审计完整。
+                orderPort.updateSupplierFlow(flowUpdate(flowId, response));
+            }
+            if (!saved) return RechargeOutboxBatchResult.Outcome.SKIPPED;
+            return finishConfirmedInvalidation(event, order, result, response.minisoReceipt());
+        }
+        // 明确failed必须先可靠保存完整回包，才能开放后续申请；留证失败由异常边界转UNKNOWN。
+        orderPort.updateSupplierFlow(flowUpdate(flowId, response));
+        port.completeInvalidation(event, result);
+        return RechargeOutboxBatchResult.Outcome.FAILED;
+    }
+
+    /** 已确认成功只补本地事实和资金，不重复HTTP；核销及许可仍由原事务裁决，参见详细设计9.3.5、9.8。 */
+    private RechargeOutboxBatchResult.Outcome finishConfirmedInvalidation(RechargeOutboxEvent event,
+            RechargeFulfillmentOrder order, InvalidationAttempt attempt, MinisoFulfillmentReceipt receipt) {
+        var invalidTime = java.time.Instant.ofEpochMilli(attempt.confirmedEpochMs());
+        if (isMiniso(order)) {
+            var existing = orderPort.findMinisoReleaseAuthorization(order.orderId());
+            if (existing.isPresent()) return completeAuthorizedMinisoRelease(event, order, existing.orElseThrow());
+            if (orderPort.isMinisoTerminalNoReleaseRequired(order.orderId())) return completeMinisoTerminalTask(event, order);
+        }
+        var update = new OrderFulfillmentStatusUpdate(order.orderId(), FulfillmentDispatchStatus.CANCELLED,
+                ORDER_STATUS_SUCCESS, DATA_STATUS_PROCESSED, attempt.flowId(), null, null, "供应商作废成功")
+                .withMinisoReceipt(receipt).withInvalidTime(invalidTime);
+        if (isMiniso(order)) {
+            var authorization = orderPort.authorizeMinisoTerminalRelease(update, event.eventId());
+            if (authorization.isPresent() && !releaseAuthorizedMinisoBalance(event, authorization.orElseThrow(), "供应商作废成功")) {
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+        } else {
+            orderPort.updateFulfillmentStatus(update);
+            if (!releaseBalanceReservationAndEnqueueDelta(event, order, "供应商作废成功")) {
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+        }
+        createWriteOffNotifyTask(order, invalidTime);
+        frequencyPort.releaseIfOwned(order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
+        outboxPort.markSuccess(event);
+        return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
+    }
+
     private RechargeOutboxBatchResult.Outcome handleInvalidOrder(
             RechargeOutboxEvent event, RechargeFulfillmentOrder order) {
         if (order == null) {
             markFailedOrManualRequired(event, "order not found for invalid", settings.retryBackoff());
             return RechargeOutboxBatchResult.Outcome.FAILED;
         }
-        if (order.terminalFailureAwaitingBalanceRelease()) {
+        try {
+            if (blockedByMinisoRedemption(event, order)) return RechargeOutboxBatchResult.Outcome.FAILED;
+        } catch (MinisoWriteOffException ex) {
+            if (!isMiniso(order) || ex.reason() != MinisoWriteOffException.Reason.OWNERSHIP_CONFLICT) throw ex;
+            // 缺凭据也表现为归属未确认，只准查单补证据；绝不因此调用远端作废或授予退款许可（9.8）。
+            if (errorLogs.shouldLog("outbox.miniso.invalid-evidence").shouldLog()) {
+                log.warn("名创作废归属证据未确认，转原订单号查单 eventId={}, orderId={}, orgCode={}",
+                        event.eventId(), order.orderId(), order.orgCode(), ex);
+            }
+            return queryMinisoReceiptForInvalidation(event, order);
+        }
+        // 作废完成仍保留订单12，独立终态及原时间用于恢复；参见详细设计9.6。
+        if (order.cancelled()) {
+            if (order.invalidTime() == null) {
+                outboxPort.markManualRequired(event, "CANCELLED_TIME_MISSING");
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+            createWriteOffNotifyTask(order, order.invalidTime());
+            if (order.balanceReserved())
+                return completeTerminalBalanceRelease(event, order, "供应商作废终态补偿释放预扣");
+            outboxPort.markSuccess(event);
+            return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
+        }
+        if (order.terminalBalanceReleasePending()) {
             return completeTerminalBalanceRelease(event, order, "供应商作废终态补偿释放预扣");
+        }
+        if (order.orderStatus() != ORDER_STATUS_SUCCESS) {
+            if (isMiniso(order)) return queryMinisoReceiptForInvalidation(event, order);
+            markFailedOrManualRequired(event, "订单尚未发券成功，不能确认券作废", settings.retryBackoff());
+            return RechargeOutboxBatchResult.Outcome.FAILED;
         }
         orderPort.updateFulfillmentStatus(new OrderFulfillmentStatusUpdate(
                 order.orderId(),
                 FulfillmentDispatchStatus.CANCEL_REQUESTED,
-                ORDER_STATUS_SUPPLIER_ACCEPTED,
+                ORDER_STATUS_SUCCESS,
                 DATA_STATUS_PROCESSING,
                 null,
                 null,
                 null,
                 "供应商作废中"));
-        SupplierGatewayResponse response = supplierGatewayPort.invalid(invalidRequest(event, order));
+        // 调用前先提交尝试事实；即使回包或任务计数丢失，新Worker也只能查证，参见详细设计2026-10-26修订。
+        boolean queryOnly = isMiniso(order) && orderPort.hasSupplierInvalidationAttempt(order.orderId(), event.eventId());
+        var request = invalidRequest(event, order, queryOnly);
+        Long flowId = null;
+        if (isMiniso(order)) {
+            flowId = orderPort.insertSupplierFlowStart(new SupplierFlowStartCommand(order.orderId(), order.outOrderSn(),
+                    order.supplierChannel(), "new", queryOnly ? "作废未知结果查证" : "本地凭据直接作废",
+                    request.supplierRequestId(), Map.of("supplier_request_id", request.supplierRequestId(),
+                            "operation", queryOnly ? MINISO_INVALID_QUERY_OPERATION : OutboxEventType.INVALID_ORDER.name())));
+        }
+        SupplierGatewayResponse response = supplierGatewayPort.invalid(request);
+        if (flowId != null) orderPort.updateSupplierFlow(flowUpdate(flowId, response));
         if (response.status() == SupplierGatewayStatus.SUCCESS) {
-            orderPort.updateFulfillmentStatus(new OrderFulfillmentStatusUpdate(
+            if (blockedByMinisoRedemption(event, order))
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            var invalidTime = clock.instant();
+            var update = new OrderFulfillmentStatusUpdate(
                     order.orderId(),
                     FulfillmentDispatchStatus.CANCELLED,
-                    ORDER_STATUS_FAILED,
+                    ORDER_STATUS_SUCCESS,
                     DATA_STATUS_PROCESSED,
+                    flowId,
                     null,
-                    response.responseCode(),
-                    response.responseMessage(),
-                    "供应商作废成功"));
-            createWriteOffNotifyTask(order);
-            if (!releaseBalanceReservationAndEnqueueDelta(event, order, "供应商作废成功")) {
+                    null,
+                    "供应商作废成功").withMinisoReceipt(response.minisoReceipt()).withInvalidTime(invalidTime);
+            if (isMiniso(order)) {
+                // 终态与首次许可必须同事务，empty只表示可信订单原本未预扣；参见详细设计9.8。
+                var authorization = orderPort.authorizeMinisoTerminalRelease(update, event.eventId());
+                if (authorization.isPresent()
+                        && !releaseAuthorizedMinisoBalance(event, authorization.get(), "供应商作废成功")) {
+                    return RechargeOutboxBatchResult.Outcome.FAILED;
+                }
+            } else {
+                orderPort.updateFulfillmentStatus(update);
+            }
+            createWriteOffNotifyTask(order, invalidTime);
+            if (!isMiniso(order) && !releaseBalanceReservationAndEnqueueDelta(event, order, "供应商作废成功")) {
                 frequencyPort.releaseIfOwned(
                         order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
                 return RechargeOutboxBatchResult.Outcome.FAILED;
@@ -849,20 +1160,125 @@ public class RechargeOutboxWorkerService {
             return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
         }
         if (response.status() == SupplierGatewayStatus.PROCESSING) {
-            outboxPort.markSuccess(event);
-            return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
+            // 作废受理不是作废完成，保留同一任务恢复且不释放资金；参见详细设计9.6。
+            markFailedOrManualRequired(event, "供应商作废处理中", settings.retryBackoff());
+            return RechargeOutboxBatchResult.Outcome.FAILED;
         }
+        // 本地凭据已齐全的不明结果不能回落普通发券查单，否则远端缺phone会再次阻断作废恢复。
         markFailedOrManualRequired(event, response.responseMessage(), settings.retryBackoff());
         return RechargeOutboxBatchResult.Outcome.FAILED;
+    }
+
+    /**
+     * 仅缺本地凭据时用原orderId普通查单，沿用原INVALID任务退避；不明作废结果使用queryOnly专用合同。
+     * 查单只能补齐发券证据，不能等同作废完成；下一轮仍须门禁及事务授权。参见详细设计9.8及2026-10-26修订。
+     */
+    private RechargeOutboxBatchResult.Outcome queryMinisoReceiptForInvalidation(
+            RechargeOutboxEvent event, RechargeFulfillmentOrder order) {
+        var request = queryRequest(event, order);
+        long flowId = orderPort.insertSupplierFlowStart(new SupplierFlowStartCommand(
+                order.orderId(), order.outOrderSn(), order.supplierChannel(), "new", "作废前查单补凭据",
+                request.supplierRequestId(), queryRequestPayload(request)));
+        var response = supplierGatewayPort.query(request);
+        orderPort.updateSupplierFlow(flowUpdate(flowId, response));
+        if (response.status() == SupplierGatewayStatus.SUCCESS && response.minisoReceipt() != null) {
+            orderPort.updateFulfillmentStatus(new OrderFulfillmentStatusUpdate(order.orderId(),
+                    FulfillmentDispatchStatus.CANCEL_REQUESTED, ORDER_STATUS_SUCCESS, DATA_STATUS_PROCESSING,
+                    flowId, null, null, "原订单号查单补齐凭据，等待作废确认").withMinisoReceipt(response.minisoReceipt()));
+        }
+        markFailedOrManualRequired(event, "MINISO_INVALID_EVIDENCE_PENDING", settings.retryBackoff());
+        return RechargeOutboxBatchResult.Outcome.FAILED;
+    }
+
+    /** 作废前、远端成功后与退款补偿统一复核持久核销证据；参见详细设计9.5。 */
+    private boolean blockedByMinisoRedemption(
+            RechargeOutboxEvent event, RechargeFulfillmentOrder order) {
+        if (!isMiniso(order)) return false;
+        var protection = minisoWriteOffProtection.get();
+        if (protection != null && protection.blockInvalidation(event.eventId(), order.orderId())) {
+            outboxPort.markManualRequired(event, "REDEEM_VOID_CONFLICT");
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isMiniso(RechargeFulfillmentOrder order) {
+        return order != null && MINISO_CHANNEL.equals(order.supplierChannel());
+    }
+
+    /** 资金先于可重试通知，最后才完成原任务；不重做核销裁决。参见详细设计9.8。 */
+    private RechargeOutboxBatchResult.Outcome completeAuthorizedMinisoRelease(
+            RechargeOutboxEvent event, RechargeFulfillmentOrder order, MinisoBalanceReleaseAuthorization authorization) {
+        if (order.balanceReserved()) {
+            if (!releaseAuthorizedMinisoBalance(event, authorization, "名创持久授权释放恢复")) {
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+        } else {
+            // 标记0意味着Redis已确认，只核对持久delta；缺行/损坏仍失败，不因Redis已不可用阻塞通知收尾。
+            orderPort.completeMinisoBalanceRelease(authorization);
+        }
+        return completeMinisoTerminalTask(event, order);
+    }
+
+    /** 已提交两类裁决共用幂等通知及任务收尾；不重做资金或核销裁决。参见详细设计9.8。 */
+    private RechargeOutboxBatchResult.Outcome completeMinisoTerminalTask(
+            RechargeOutboxEvent event, RechargeFulfillmentOrder order) {
+        if (order.cancelled()) {
+            if (order.invalidTime() == null) {
+                outboxPort.markManualRequired(event, "CANCELLED_TIME_MISSING");
+                return RechargeOutboxBatchResult.Outcome.FAILED;
+            }
+            createWriteOffNotifyTask(order, order.invalidTime());
+        } else {
+            createOrderStatusNotifyTask(order, LegacyOrderStatusCode.FAILED);
+        }
+        frequencyPort.releaseIfOwned(
+                order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
+        outboxPort.markSuccess(event);
+        return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
+    }
+
+    /** 冻结event/amount/身份执行锁外Redis；确认成功后只走同主事务delta及标记收尾。参见详细设计9.8。 */
+    private boolean releaseAuthorizedMinisoBalance(
+            RechargeOutboxEvent event, MinisoBalanceReleaseAuthorization authorization, String reason) {
+        var result = balanceReservationReleasePort.release(new BalanceReservationReleaseCommand(
+                authorization.orgCode(), authorization.orderId(), authorization.outOrderSn(), authorization.amount(),
+                RELEASE_TYPE, authorization.sourceEventId(), reason == null ? "" : reason));
+        if (!result.succeeded()) {
+            String failReason = result.failReason().isBlank() ? result.failCode() : result.failReason();
+            markFailedOrManualRequired(event, "release balance reservation failed: " + failReason, settings.retryBackoff());
+            return false;
+        }
+        orderPort.completeMinisoBalanceRelease(authorization);
+        return true;
     }
 
     private RechargeOutboxBatchResult.Outcome completeTerminalBalanceRelease(
             RechargeOutboxEvent event,
             RechargeFulfillmentOrder order,
             String reason) {
+        if (blockedByMinisoRedemption(event, order))
+            return RechargeOutboxBatchResult.Outcome.FAILED;
         if (!releaseBalanceReservationAndEnqueueDelta(event, order, reason)) {
             return RechargeOutboxBatchResult.Outcome.FAILED;
         }
+        frequencyPort.releaseIfOwned(
+                order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
+        outboxPort.markSuccess(event);
+        return RechargeOutboxBatchResult.Outcome.SUCCEEDED;
+    }
+
+    /**
+     * 成功业务事实已提交后补齐消费确认；确认失败保留同一Outbox恢复，不再次请求供应商。
+     * 参见详细设计「9.2 成功预扣收尾最小修订」。确认不退款、不新增扣款delta，后续成功副作用保持原语义。
+     */
+    private RechargeOutboxBatchResult.Outcome completeSuccessfulOrder(
+            RechargeOutboxEvent event, RechargeFulfillmentOrder order) {
+        if (order.balanceReserved() && !orderFunds.confirm(order)) {
+            markFailedOrManualRequired(event, "successful order balance consumption confirmation failed", settings.retryBackoff());
+            return RechargeOutboxBatchResult.Outcome.FAILED;
+        }
+        createOrderStatusNotifyTask(order, LegacyOrderStatusCode.SUCCESS);
         frequencyPort.releaseIfOwned(
                 order.orgCode(), order.account(), order.orderId(), settings.frequencySuccessMinimumHold());
         outboxPort.markSuccess(event);
@@ -873,30 +1289,20 @@ public class RechargeOutboxWorkerService {
             RechargeOutboxEvent event,
             RechargeFulfillmentOrder order,
             String reason) {
-        /*
-         * docs/交行直充业务系统高可用方案设计.md「14.6 订单最终失败/作废退款协议」
-         * 要求终态失败后释放 Redis reservation，并生成正向 BALANCE_DELTA_FLUSH 沉淀回旧表余额。
-         * releaseEventId 使用当前 outbox 事件 ID 保证 Redis Lua 幂等；若 Redis 回补失败，不能先写
-         * MySQL 余额反向事件，否则 Redis 与旧表会继续扩大偏差，因此保留当前 outbox 重试入口。
-         */
-        BalanceReservationReleaseResult releaseResult = balanceReservationReleasePort.release(
-                new BalanceReservationReleaseCommand(
-                        order.orgCode(),
-                        order.orderId(),
-                        order.outOrderSn(),
-                        order.orderPrice(),
-                        "RELEASE",
-                        event.eventId(),
-                        reason == null ? "" : reason));
+        // 独立资金入口负责可信订单锁、Redis幂等及Delta/预扣标记的原子收尾，见详细设计独立资金协议。
+        BalanceReservationReleaseResult releaseResult = orderFunds.release(order, reason);
         if (!releaseResult.succeeded()) {
+            // 证据不足属于预期资金保护，高频重试按失败类别采样warn，避免故障期间日志风暴。
+            if (errorLogs.shouldLog("funds.release." + releaseResult.failCode()).shouldLog()) {
+                log.warn("订单资金释放被拒绝 eventId={}, orgCode={}, orderId={}, failCode={}",
+                        event.eventId(), order.orgCode(), order.orderId(), releaseResult.failCode());
+            }
             String failReason = releaseResult.failReason().isBlank()
                     ? releaseResult.failCode()
                     : releaseResult.failReason();
             markFailedOrManualRequired(event, "release balance reservation failed: " + failReason, settings.retryBackoff());
             return false;
         }
-        enqueueReleaseBalanceDelta(order, reason);
-        orderPort.markBalanceReleased(order.orderId());
         return true;
     }
 
@@ -949,62 +1355,17 @@ public class RechargeOutboxWorkerService {
         return "outbox retry exhausted: " + event.lastError();
     }
 
-    private void enqueueReleaseBalanceDelta(RechargeFulfillmentOrder order, String reason) {
-        /*
-         * docs/交行直充业务系统详细设计.md「9.2 余额 Delta 刷账 Outbox」要求作废/失败完成后
-         * 写入 delta_type=RELEASE 的刷账事件（event_id=balance-flush-release-{orderId}）。
-         * 这里仅写可靠事件，不在 Worker 线程直接改 mc_ext_depart.balance，
-         * 保持余额刷账的 CAS 抢占、按 org 聚合和重试语义（高可用「14.7」）。
-         */
-        balanceDeltaFlushOutboxPort.enqueueBalanceDeltaFlush(new BalanceDeltaFlushOutboxCommand(
-                order.orgCode(),
-                order.orderId(),
-                order.outOrderSn(),
-                order.orderPrice(),
-                "RELEASE",
-                reason == null ? "" : reason));
-    }
-
+    /** 三个入口共用通道准备规则，银行空URL仍建任务；参见详细设计「交行 2104 通知实施细化」。 */
     private void createOrderStatusNotifyTask(RechargeFulfillmentOrder order, LegacyOrderStatusCode orderStatus) {
-        if (!hasNotifyUrl(order)) {
-            return;
-        }
-        String orderStatusCode = Integer.toString(orderStatus.code());
-        Map<String, String> payload = notifyPayloadSigner.signOrderStatus(order, orderStatusCode, clock.instant());
-        notifyTaskPort.insertIfAbsent(new RechargeNotifyTaskDraft(
-                "notify-order-" + order.orderId() + "-" + orderStatusCode,
-                "ORDER_STATUS",
-                order.orgCode(),
-                order.orderId(),
-                order.outOrderSn(),
-                order.notifyUrl(),
-                orderStatusCode,
-                payload,
-                DEFAULT_NOTIFY_MAX_RETRY_COUNT,
-                LocalDateTime.now(clock)));
+        notifyPreparation.orderStatus(order,Integer.toString(orderStatus.code()),DEFAULT_NOTIFY_MAX_RETRY_COUNT)
+                .ifPresent(notifyTaskPort::insertIfAbsent);
     }
 
-    private void createWriteOffNotifyTask(RechargeFulfillmentOrder order) {
-        if (!hasNotifyUrl(order)) {
-            return;
-        }
-        Map<String, String> payload = notifyPayloadSigner.signWriteOff(order, clock.instant());
-        notifyTaskPort.insertIfAbsent(new RechargeNotifyTaskDraft(
-                "notify-writeoff-" + order.orderId() + "-cancelled",
-                "VOUCHER_STATE",
-                order.orgCode(),
-                order.orderId(),
-                order.outOrderSn(),
-                order.notifyUrl(),
-                "CANCELLED",
-                payload,
-                DEFAULT_NOTIFY_MAX_RETRY_COUNT,
-                LocalDateTime.now(clock)));
+    private void createWriteOffNotifyTask(RechargeFulfillmentOrder order, java.time.Instant invalidTime) {
+        notifyPreparation.cancelled(order,invalidTime,DEFAULT_NOTIFY_MAX_RETRY_COUNT)
+                .ifPresent(notifyTaskPort::insertIfAbsent);
     }
 
-    private static boolean hasNotifyUrl(RechargeFulfillmentOrder order) {
-        return order.notifyUrl() != null && !order.notifyUrl().isBlank();
-    }
 
     private static SupplierDispatchGatewayRequest dispatchRequest(RechargeOutboxEvent event, RechargeFulfillmentOrder order) {
         return new SupplierDispatchGatewayRequest(
@@ -1020,7 +1381,8 @@ public class RechargeOutboxWorkerService {
                 Map.of("outbox_payload", event.payload()));
     }
 
-    private static SupplierInvalidGatewayRequest invalidRequest(RechargeOutboxEvent event, RechargeFulfillmentOrder order) {
+    private static SupplierInvalidGatewayRequest invalidRequest(
+            RechargeOutboxEvent event, RechargeFulfillmentOrder order, boolean queryOnly) {
         return new SupplierInvalidGatewayRequest(
                 event.eventId(),
                 order.orderId(),
@@ -1028,7 +1390,8 @@ public class RechargeOutboxWorkerService {
                 order.orgCode(),
                 order.account(),
                 order.supplierChannel(),
-                Map.of("outbox_payload", event.payload()));
+                Map.of("outbox_payload", event.payload()),
+                queryOnly);
     }
 
     private static SupplierQueryGatewayRequest queryRequest(RechargeOutboxEvent event, RechargeFulfillmentOrder order) {
@@ -1114,6 +1477,6 @@ public class RechargeOutboxWorkerService {
                 response.responseCode(),
                 response.responseMessage(),
                 response.supplierOrderId(),
-                response.rawResponse());
+                response.rawResponse(), response.httpStatus());
     }
 }

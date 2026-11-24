@@ -22,6 +22,7 @@ import com.cardshop.trade.engine.application.recharge.ReplicationWaitResult;
 import com.cardshop.trade.engine.application.recharge.RedisHaGuardPort;
 import com.cardshop.trade.engine.application.logging.LogStormGuard;
 import com.cardshop.trade.engine.application.v1.CreateRechargeOrderUseCase;
+import com.cardshop.trade.engine.application.v1.RechargeOrderExistencePort;
 import com.cardshop.trade.engine.application.v1.RechargeOrderIdGenerator;
 import com.cardshop.trade.engine.application.v1.V1CardApiResult;
 import com.cardshop.trade.engine.application.v1.V1CardApiResultStatus;
@@ -82,6 +83,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
     private static final String LOG_EVENT_PRODUCT_CACHE_UNAVAILABLE = "v1-create-order.product-cache.unavailable";
     private static final LogStormGuard PRODUCT_CACHE_ERROR_LOG_GUARD =
             LogStormGuard.atMostOncePer(PRODUCT_CACHE_ERROR_LOG_INTERVAL);
+    private static final LogStormGuard PERSISTENCE_ERROR_LOG_GUARD = LogStormGuard.defaultGuard();
+    private static final String STAGE_PERSISTED_EXISTENCE = "persisted_existence";
 
     private final V1ProtocolPrecheckService precheckService;
     private final RequestHashCanonicalizer requestHashCanonicalizer;
@@ -98,6 +101,7 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
     private final V1RechargeAcceptSettings settings;
     private final Executor tradeDbTaskExecutor;
     private final Supplier<V1CreateOrderStageObserver> stageObserverSupplier;
+    private final RechargeOrderExistencePort orderExistencePort;
 
     public V1CreateRechargeOrderUseCaseService(
             V1ProtocolPrecheckService precheckService,
@@ -108,7 +112,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
             RechargeOrderIdGenerator orderIdGenerator,
             Clock clock,
             V1RechargeAcceptSettings settings,
-            Executor tradeDbTaskExecutor) {
+            Executor tradeDbTaskExecutor,
+            RechargeOrderExistencePort orderExistencePort) {
         this(
                 precheckService,
                 requestHashCanonicalizer,
@@ -124,7 +129,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 clock,
                 settings,
                 tradeDbTaskExecutor,
-                V1CreateOrderStageObserver.noop());
+                V1CreateOrderStageObserver.noop(),
+                orderExistencePort);
     }
 
     public V1CreateRechargeOrderUseCaseService(
@@ -137,7 +143,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
             RechargeOrderIdGenerator orderIdGenerator,
             Clock clock,
             V1RechargeAcceptSettings settings,
-            Executor tradeDbTaskExecutor) {
+            Executor tradeDbTaskExecutor,
+            RechargeOrderExistencePort orderExistencePort) {
         this(
                 precheckService,
                 requestHashCanonicalizer,
@@ -153,7 +160,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 clock,
                 settings,
                 tradeDbTaskExecutor,
-                V1CreateOrderStageObserver.noop());
+                V1CreateOrderStageObserver.noop(),
+                orderExistencePort);
     }
 
     public V1CreateRechargeOrderUseCaseService(
@@ -167,7 +175,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
             RechargeOrderIdGenerator orderIdGenerator,
             Clock clock,
             V1RechargeAcceptSettings settings,
-            Executor tradeDbTaskExecutor) {
+            Executor tradeDbTaskExecutor,
+            RechargeOrderExistencePort orderExistencePort) {
         this(
                 precheckService,
                 requestHashCanonicalizer,
@@ -183,7 +192,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 clock,
                 settings,
                 tradeDbTaskExecutor,
-                V1CreateOrderStageObserver.noop());
+                V1CreateOrderStageObserver.noop(),
+                orderExistencePort);
     }
 
     public V1CreateRechargeOrderUseCaseService(
@@ -198,7 +208,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
             RechargeOrderIdGenerator orderIdGenerator,
             Clock clock,
             V1RechargeAcceptSettings settings,
-            Executor tradeDbTaskExecutor) {
+            Executor tradeDbTaskExecutor,
+            RechargeOrderExistencePort orderExistencePort) {
         this(
                 precheckService,
                 requestHashCanonicalizer,
@@ -214,7 +225,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 clock,
                 settings,
                 tradeDbTaskExecutor,
-                V1CreateOrderStageObserver.noop());
+                V1CreateOrderStageObserver.noop(),
+                orderExistencePort);
     }
 
     public V1CreateRechargeOrderUseCaseService(
@@ -230,7 +242,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
             RechargeOrderIdGenerator orderIdGenerator,
             Clock clock,
             V1RechargeAcceptSettings settings,
-            Executor tradeDbTaskExecutor) {
+            Executor tradeDbTaskExecutor,
+            RechargeOrderExistencePort orderExistencePort) {
         this(
                 precheckService,
                 requestHashCanonicalizer,
@@ -246,40 +259,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 clock,
                 settings,
                 tradeDbTaskExecutor,
-                V1CreateOrderStageObserver.noop());
-    }
-
-    public V1CreateRechargeOrderUseCaseService(
-            V1ProtocolPrecheckService precheckService,
-            RequestHashCanonicalizer requestHashCanonicalizer,
-            V1MerchantProfilePort merchantProfilePort,
-            V1ProductCandidateSelector productCandidateSelector,
-            AcceptRechargeOrderPort acceptRechargeOrderPort,
-            RechargeAcceptReliabilityPort reliabilityPort,
-            PersistRechargeOrderMessagePublisher persistMessagePublisher,
-            AcceptAnomalyRecordPort acceptAnomalyRecordPort,
-            RedisHaGuardPort redisHaGuardPort,
-            V1ProductConfigPreheatPort productConfigPreheatPort,
-            RechargeOrderIdGenerator orderIdGenerator,
-            Clock clock,
-            V1RechargeAcceptSettings settings,
-            Executor tradeDbTaskExecutor) {
-        this(
-                precheckService,
-                requestHashCanonicalizer,
-                merchantProfilePort,
-                productCandidateSelector,
-                acceptRechargeOrderPort,
-                reliabilityPort,
-                persistMessagePublisher,
-                acceptAnomalyRecordPort,
-                redisHaGuardPort,
-                productConfigPreheatPort,
-                orderIdGenerator,
-                clock,
-                settings,
-                tradeDbTaskExecutor,
-                V1CreateOrderStageObserver.noop());
+                V1CreateOrderStageObserver.noop(),
+                orderExistencePort);
     }
 
     public V1CreateRechargeOrderUseCaseService(
@@ -297,7 +278,7 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
             Clock clock,
             V1RechargeAcceptSettings settings,
             Executor tradeDbTaskExecutor,
-            V1CreateOrderStageObserver stageObserver) {
+            RechargeOrderExistencePort orderExistencePort) {
         this(
                 precheckService,
                 requestHashCanonicalizer,
@@ -313,7 +294,8 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 clock,
                 settings,
                 tradeDbTaskExecutor,
-                () -> stageObserver == null ? V1CreateOrderStageObserver.noop() : stageObserver);
+                V1CreateOrderStageObserver.noop(),
+                orderExistencePort);
     }
 
     public V1CreateRechargeOrderUseCaseService(
@@ -331,10 +313,48 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
             Clock clock,
             V1RechargeAcceptSettings settings,
             Executor tradeDbTaskExecutor,
-            Supplier<V1CreateOrderStageObserver> stageObserverSupplier) {
+            V1CreateOrderStageObserver stageObserver,
+            RechargeOrderExistencePort orderExistencePort) {
+        this(
+                precheckService,
+                requestHashCanonicalizer,
+                merchantProfilePort,
+                productCandidateSelector,
+                acceptRechargeOrderPort,
+                reliabilityPort,
+                persistMessagePublisher,
+                acceptAnomalyRecordPort,
+                redisHaGuardPort,
+                productConfigPreheatPort,
+                orderIdGenerator,
+                clock,
+                settings,
+                tradeDbTaskExecutor,
+                () -> stageObserver == null ? V1CreateOrderStageObserver.noop() : stageObserver,
+                orderExistencePort);
+    }
+
+    public V1CreateRechargeOrderUseCaseService(
+            V1ProtocolPrecheckService precheckService,
+            RequestHashCanonicalizer requestHashCanonicalizer,
+            V1MerchantProfilePort merchantProfilePort,
+            V1ProductCandidateSelector productCandidateSelector,
+            AcceptRechargeOrderPort acceptRechargeOrderPort,
+            RechargeAcceptReliabilityPort reliabilityPort,
+            PersistRechargeOrderMessagePublisher persistMessagePublisher,
+            AcceptAnomalyRecordPort acceptAnomalyRecordPort,
+            RedisHaGuardPort redisHaGuardPort,
+            V1ProductConfigPreheatPort productConfigPreheatPort,
+            RechargeOrderIdGenerator orderIdGenerator,
+            Clock clock,
+            V1RechargeAcceptSettings settings,
+            Executor tradeDbTaskExecutor,
+            Supplier<V1CreateOrderStageObserver> stageObserverSupplier,
+            RechargeOrderExistencePort orderExistencePort) {
         this.precheckService = precheckService;
         this.requestHashCanonicalizer = requestHashCanonicalizer;
         this.merchantProfilePort = merchantProfilePort;
+        this.orderExistencePort = Objects.requireNonNull(orderExistencePort, "orderExistencePort must not be null");
         this.productCandidateSelector = productCandidateSelector;
         this.productConfigPreheatPort = productConfigPreheatPort == null
                 ? V1ProductConfigPreheatPort.noop()
@@ -381,6 +401,21 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                     V1CreateOrderStageObserver.STAGE_PREPARE,
                     Duration.ofNanos(Math.max(0L, System.nanoTime() - startedNanos)));
         }
+    }
+
+    /** 已由独立服务凭证鉴权的人工单；归属与业务校验在 DB 执行器完成，绝不合成银行签名。 */
+    public CompletionStage<V1CardApiResult> createAdminMinisoOrder(AdminMinisoCreate command, AdminMinisoCreate.Policy policy) {
+        if (!command.valid()) return CompletableFuture.completedFuture(V1CardApiResultStatus.PARAM_ERROR.result());
+        return CompletableFuture.supplyAsync(() -> {
+            if (!policy.owns(command)) return Preparation.error(V1CardApiResultStatus.AUTH_FAILED.result());
+            var merchant = merchantProfilePort.findByAppIdAndOrgCode(command.appId(), command.orgCode())
+                    .filter(m -> m.enabled() && command.appId().equals(m.appId()) && command.orgCode().equals(m.orgCode()));
+            if (merchant.isEmpty()) return Preparation.error(V1CardApiResultStatus.AUTH_FAILED.result());
+            var request = new V1RechargeCreateOrderRequest(command.orgCode(), command.outOrderSn(), command.parentProductId(),
+                    null, command.account(), command.num(), null, null, null, UUID.randomUUID().toString().replace("-", ""), null, null);
+            return prepareOrder(merchant.get(), request, command, policy);
+        }, tradeDbTaskExecutor).thenCompose(p -> p.errorResult != null ? CompletableFuture.completedFuture(p.errorResult)
+                : acceptAfterDependencyGate(p));
     }
 
     private void recordStage(String stage, Duration duration) {
@@ -522,6 +557,7 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 Map.entry("product_type", command.productType()),
                 Map.entry("coupon_type", command.couponType()),
                 Map.entry("supplier_channel", command.supplierChannel()),
+                Map.entry("supplier_batch_id", command.supplierBatchId()),
                 Map.entry("order_status", orderStatus(validationStatus)),
                 Map.entry("validation_status", validationStatus),
                 Map.entry("fail_code", acceptResult.failCode()),
@@ -559,19 +595,19 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
 
     private Preparation prepare(V1MerchantCommand command) {
         Optional<V1MerchantProfile> maybeMerchant = merchantProfilePort.findByAppIdAndOrgCode(command.appId(), command.orgCode());
-        if (maybeMerchant.isEmpty() || !StringUtils.hasText(maybeMerchant.get().aesKey())) {
+        if (maybeMerchant.isEmpty()) {
             log.warn("V1直充下单商户资料缺失 appId={}, orgCode={}", command.appId(), command.orgCode());
             return Preparation.error(V1CardApiResultStatus.AUTH_FAILED.result());
         }
 
         V1MerchantProfile merchant = maybeMerchant.get();
         /*
-         * 创建用例将 Controller 传入的 X-Load-Test 原值交给三参预检；查询/作废等用例仍走两参预检，不启用压测旁路。
+         * 历史X-Load-Test参数仅作调用兼容，V1.2在所有接口完整验签，不能跳过签名结果比对。
          * 参见详细设计「3. API/V1 接入层」。
          */
         V1ProtocolPrecheckResult<V1RechargeCreateOrderRequest> precheck = precheckService.precheckCreate(
                 command.rawBody(),
-                new V1MerchantSecurityProfile(merchant.appId(), merchant.orgCode(), merchant.aesKey()),
+                new V1MerchantSecurityProfile(merchant.appId(), merchant.orgCode(), merchant.aesKey(), command.signingCredential()),
                 command.loadTestHeader());
         if (!precheck.valid()) {
             return Preparation.error(protocolFailure(precheck.reason()));
@@ -582,6 +618,31 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
         if (syntaxError != null) {
             return Preparation.error(V1CardApiResultStatus.PARAM_ERROR.result(syntaxError));
         }
+        return prepareOrder(merchant, request, null, null);
+    }
+
+    private Preparation prepareOrder(V1MerchantProfile merchant, V1RechargeCreateOrderRequest request,
+                                     AdminMinisoCreate admin, AdminMinisoCreate.Policy policy) {
+        /*
+         * 可信持久占用不依赖 Redis/Fallback 展示查询，且先于选品和失败事实发布。
+         * prepare 已隔离到 tradeDbTaskExecutor；参见详细设计「3. API/V1 接入层」「8.2.1」。
+         */
+        long existenceStartedNanos = System.nanoTime();
+        try {
+            if (orderExistencePort.existsPersistedOrder(merchant.orgCode(), request.outOrderSn())) {
+                return Preparation.error(V1CardApiResultStatus.ORDER_DUPLICATE.result("订单号重复"));
+            }
+        } catch (RuntimeException ex) {
+            // 接单热路径在数据库故障时采样错误栈，失败关闭且不产生 Redis/失败单副作用。
+            if (PERSISTENCE_ERROR_LOG_GUARD.shouldLog("v1-create.persisted-existence-failure").shouldLog()) {
+                log.error("V1下单持久占用检查失败，Redis接单前拒绝 orgCode={}, outOrderSn={}",
+                        merchant.orgCode(), request.outOrderSn(), ex);
+            }
+            return Preparation.error(V1CardApiResultStatus.SYSTEM_BUSY.result("系统繁忙"));
+        } finally {
+            recordStage(STAGE_PERSISTED_EXISTENCE,
+                    Duration.ofNanos(Math.max(0L, System.nanoTime() - existenceStartedNanos)));
+        }
         String notifyUrl = normalizeNotifyUrl(request.notifyUrl());
 
         V1ProductSelection productSelection;
@@ -590,6 +651,17 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                     merchant.orgCode(),
                     request.productId(),
                     request.account());
+            if (admin != null) {
+                if (productSelection.validationStatus() != ValidationStatus.PASSED || !productSelection.productSnapshotAvailable()
+                        || !"MINISO".equals(productSelection.supplierChannel()) || !Integer.valueOf(1).equals(productSelection.productType())
+                        || !StringUtils.hasText(productSelection.supplierBatchId()) || productSelection.salePriceCent() == null
+                        || productSelection.salePriceCent() <= 0 || productSelection.basePriceCent() == null
+                        || productSelection.salePriceCent() < productSelection.basePriceCent()) {
+                    return Preparation.error(V1CardApiResultStatus.BUSINESS_FAILED.result("不支持的商品或售价"));
+                }
+                var rejection = policy.check(admin, productSelection);
+                if (rejection != null) return Preparation.error(rejection);
+            }
             /*
              * 参见详细设计「6. Redis 受理与缓存层」：父商品选品快照已经由缓存选择器完成逻辑过期
              * 和单飞刷新。接单 Lua 前再执行 compare-and-repair，仅当 Redis 父快照仍匹配当前请求时
@@ -619,7 +691,7 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 merchant.orgCode(),
                 merchant.appId(),
                 request.outOrderSn(),
-                orderIdGenerator.nextOrderId(),
+                admin == null ? orderIdGenerator.nextOrderId() : admin.orderId(),
                 request.productId(),
                 productSelection.selectedProductId(),
                 request.account(),
@@ -643,7 +715,7 @@ public class V1CreateRechargeOrderUseCaseService implements CreateRechargeOrderU
                 productSelection.cacheFingerprint(),
                 productSelection.productSnapshotAvailable(),
                 now,
-                now + settings.firstPersistRetryDelay().toMillis());
+                now + settings.firstPersistRetryDelay().toMillis()).withSupplierBatchId(productSelection.supplierBatchId());
         return Preparation.ready(acceptCommand, request.outOrderSn());
     }
 

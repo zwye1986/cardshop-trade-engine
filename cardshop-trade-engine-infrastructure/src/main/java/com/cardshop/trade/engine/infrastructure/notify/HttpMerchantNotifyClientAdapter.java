@@ -13,6 +13,11 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.function.Supplier;
+import java.util.Map;
+import com.cardshop.trade.engine.application.v1.crypto.V12SigningCredentialStorePort;
+import com.cardshop.trade.engine.application.v1.crypto.V12MessageSignatures;
+import com.fasterxml.jackson.core.type.TypeReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,11 +42,18 @@ public class HttpMerchantNotifyClientAdapter implements MerchantNotifyClientPort
     private static final String LOG_EVENT_HTTP_EXCEPTION = "merchant-notify.http.exception";
 
     private final HttpClient httpClient;
+    private final Supplier<V12SigningCredentialStorePort> credentialStore;
     private final ObjectMapper objectMapper;
     private final Duration timeout;
     private final LogStormGuard logStormGuard = LogStormGuard.defaultGuard();
 
     public HttpMerchantNotifyClientAdapter(HttpClient httpClient, ObjectMapper objectMapper, Duration timeout) {
+        this(httpClient,objectMapper,timeout,() -> null);
+    }
+
+    public HttpMerchantNotifyClientAdapter(HttpClient httpClient, ObjectMapper objectMapper, Duration timeout,
+                                           Supplier<V12SigningCredentialStorePort> credentialStore) {
+        this.credentialStore = credentialStore;
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient must not be null");
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
         this.timeout = timeout == null || timeout.isZero() || timeout.isNegative() ? DEFAULT_TIMEOUT : timeout;
@@ -57,6 +69,30 @@ public class HttpMerchantNotifyClientAdapter implements MerchantNotifyClientPort
             return MerchantNotifySendResult.failed(HTTP_STATUS_NOT_SENT, "blank notify_url");
         }
         try {
+            // 对应详细设计3.1、9.3：正常重试不重签，按可信任务商户和原文keyId确认历史密钥未撤销。
+            var store = credentialStore.get();
+            if (store == null || request.orgCode() == null || request.orgCode().isBlank()
+                    || request.orderId() == null || request.orderId().isBlank()
+                    || request.outOrderSn() == null || request.outOrderSn().isBlank()) {
+                return MerchantNotifySendResult.failed(HTTP_STATUS_NOT_SENT, "V1.2 trusted task identity unavailable");
+            }
+            Map<String,Object> payload = objectMapper.readValue(request.payload(),new TypeReference<>() {});
+            if (payload == null || !(payload.get("keyId") instanceof String keyId) || keyId.isBlank()) {
+                return MerchantNotifySendResult.failed(HTTP_STATUS_NOT_SENT, "V1.2 callback keyId missing or invalid");
+            }
+            var credential = store.findForCallback(request.orgCode(), keyId);
+            if (credential.isEmpty() || !request.orgCode().equals(credential.get().orgCode())) {
+                return MerchantNotifySendResult.failed(HTTP_STATUS_NOT_SENT, "V1.2 signing key revoked or missing");
+            }
+            var operation = payload.containsKey("order_status") ? V12MessageSignatures.Operation.ORDER_CALLBACK
+                    : V12MessageSignatures.Operation.WRITEOFF_CALLBACK;
+            // 密钥不绑定订单；独立核对任务的可信订单身份，避免合法商户签名替换待发任务的订单。
+            if (!request.orderId().equals(payload.get("order_id"))
+                    || !request.outOrderSn().equals(payload.get("out_order_sn"))
+                    || !V12MessageSignatures.verifyCallback(operation,payload,
+                    credential.get().keyId(),credential.get().signKey())) {
+                return MerchantNotifySendResult.failed(HTTP_STATUS_NOT_SENT, "V1.2 callback signature or task identity mismatch");
+            }
             HttpRequest httpRequest = HttpRequest.newBuilder(URI.create(request.notifyUrl()))
                     .timeout(timeout)
                     .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON)
@@ -77,14 +113,15 @@ public class HttpMerchantNotifyClientAdapter implements MerchantNotifyClientPort
         } catch (Exception ex) {
             LogDecision decision = logStormGuard.shouldLog(LOG_EVENT_HTTP_EXCEPTION);
             if (decision.shouldLog()) {
-                log.error("商户回调HTTP发送异常 taskId={}, notifyUrl={}, occurrence={}, sampled={}",
-                        request.taskId(),
-                        request.notifyUrl(),
-                        decision.occurrence(),
-                        decision.sampledOccurrence(),
-                        ex);
+                // URI/传输异常可能包含回调URL密钥或报文，保留原栈帧而不记录原文/cause；参见详细设计9.5。
+                var safe = new IllegalStateException("merchant callback failed: " + ex.getClass().getSimpleName());
+                safe.setStackTrace(ex.getStackTrace());
+                log.error("商户回调HTTP发送异常 taskId={}, orgCode={}, orderId={}, occurrence={}, sampled={}",
+                        request.taskId(), request.orgCode(), request.orderId(),
+                        decision.occurrence(), decision.sampledOccurrence(),
+                        safe);
             }
-            return MerchantNotifySendResult.failed(HTTP_STATUS_NOT_SENT, ex.getMessage());
+            return MerchantNotifySendResult.failed(HTTP_STATUS_NOT_SENT, "merchant callback failed: " + ex.getClass().getSimpleName());
         }
     }
 }

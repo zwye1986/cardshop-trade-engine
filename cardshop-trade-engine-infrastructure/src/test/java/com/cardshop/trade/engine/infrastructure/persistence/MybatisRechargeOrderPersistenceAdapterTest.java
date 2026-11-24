@@ -40,6 +40,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
                 store,
                 store,
                 store,
+                store.facts.verifier(),
                 new ObjectMapper());
 
         adapter.persist(aggregate(snapshot("PASSED", true, "", "")));
@@ -47,6 +48,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
         assertThat(store.order.getOrderId()).isEqualTo("ORDER-1001");
         assertThat(store.order.getOutOrderId()).isEqualTo("OUT-1001");
         assertThat(store.order.getProductCode()).isEqualTo("SKU-100");
+        assertThat(store.order.getTradeEngineOwned()).isEqualTo(1);
         assertThat(store.order.getParentId()).isEqualTo("PARENT-100");
         assertThat(store.order.getProductName()).isEqualTo("交行话费100元");
         assertThat(store.order.getOrderPrice()).isEqualTo(5200L);
@@ -59,6 +61,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
         assertThat(store.order.getEditTime()).isEqualTo(LocalDateTime.of(2026, 7, 7, 9, 30));
 
         assertThat(store.ext.getOrderId()).isEqualTo("ORDER-1001");
+        assertThat(store.ext.getSupplierBatchId()).isEqualTo("100023");
         assertThat(store.ext.getPersistMsgId()).isEqualTo("persist-ORDER-1001-01");
         assertThat(store.ext.getPersistStatus()).isEqualTo("DB_PERSISTED");
         assertThat(store.ext.getPersistSource()).isEqualTo(PersistSource.MQ_SNAPSHOT_FALLBACK.name());
@@ -87,7 +90,8 @@ class MybatisRechargeOrderPersistenceAdapterTest {
         assertThat(dispatchOutbox.getNextRetryTime()).isEqualTo(LocalDateTime.of(2026, 7, 7, 9, 30, 1));
         assertThat(dispatchOutbox.getPayload())
                 .contains("\"order_id\":\"ORDER-1001\"")
-                .contains("\"supplier_channel\":\"BOCOM\"");
+                .contains("\"supplier_channel\":\"BOCOM\"")
+                .contains("\"supplier_batch_id\":\"100023\"");
 
         RechargeBalanceDeltaOutboxDO balanceOutbox = store.balanceByEventId("balance-flush-ORDER-1001");
         assertThat(balanceOutbox.getDeltaType()).isEqualTo("PRE_DEDUCT");
@@ -109,6 +113,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
                 store,
                 store,
                 store,
+                store.facts.verifier(),
                 new ObjectMapper());
 
         adapter.persist(aggregate(snapshot("FAILED", false, "PRODUCT_NOT_ALLOWED", "商品无权限")));
@@ -127,6 +132,10 @@ class MybatisRechargeOrderPersistenceAdapterTest {
     @Test
     void skipsPreDeductRecordWhenOrderAlreadyExists() {
         RecordingStore store = new RecordingStore();
+        var converter = new RechargeOrderPersistenceRowConverter(new ObjectMapper());
+        var existing = aggregate(snapshot("PASSED", true, "", ""));
+        store.facts.orders.put("ORDER-1001", converter.toMcOrder(existing));
+        store.facts.extensions.put("ORDER-1001", converter.toExt(existing));
         store.nextOrderInsertResult = 0;
         MybatisRechargeOrderPersistenceAdapter adapter = new MybatisRechargeOrderPersistenceAdapter(
                 store,
@@ -134,6 +143,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
                 store,
                 store,
                 store,
+                store.facts.verifier(),
                 new ObjectMapper());
 
         adapter.persist(aggregate(snapshot("PASSED", true, "", "")));
@@ -153,6 +163,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
                 store,
                 store,
                 store,
+                store.facts.verifier(),
                 new ObjectMapper());
 
         adapter.persist(aggregate(snapshot("PASSED", true, "", "")));
@@ -213,7 +224,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
                 "PERSIST_QUEUED",
                 1L,
                 0L,
-                1);
+                1).withSupplierBatchId("100023");
     }
 
     private static final class RecordingStore
@@ -225,6 +236,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
 
         private McOrderDO order;
         private RechargeOrderExtDO ext;
+        private final RecordingOrderFacts facts = new RecordingOrderFacts();
         private final List<RechargeDispatchOutboxDO> dispatchOutboxes = new ArrayList<>();
         private final List<RechargeBalanceDeltaOutboxDO> balanceOutboxes = new ArrayList<>();
         private final List<McDepartRecordDO> departRecords = new ArrayList<>();
@@ -253,6 +265,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
                 return 0;
             }
             this.order = order;
+            facts.orders.put(order.getOrderId(), order);
             ordersByDirectKey.put(directKey, order);
             orderInsertResults.add(1);
             return 1;
@@ -262,6 +275,7 @@ class MybatisRechargeOrderPersistenceAdapterTest {
         public int insertOrUpdatePersistState(RechargeOrderExtDO ext) {
             extPersistCalls++;
             this.ext = ext;
+            facts.extensions.put(ext.getOrderId(), ext);
             return 1;
         }
 
