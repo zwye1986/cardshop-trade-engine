@@ -96,6 +96,7 @@ trade:
         ip:
         port: 19999
         logpath: /data/logs/cardshop-trade-engine/xxl-job
+        # 本模板用于预生产，保留30天；生产主DataId必须使用-1关闭XXL清理。
         log-retention-days: 30
     integration:
       # 内部人工联调入口只允许 dev/test 使用；prod 默认关闭。

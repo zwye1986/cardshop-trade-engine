@@ -87,7 +87,8 @@ public class TradeEngineXxlJobConfiguration {
         executor.setIp(blankToNull(executorProperties.getIp()));
         executor.setPort(executorProperties.getPort());
         executor.setLogPath(executorProperties.getLogpath());
-        executor.setLogRetentionDays(Math.max(1, executorProperties.getLogRetentionDays()));
+        // XXL 2.4.1 约定小于3时关闭执行器日志清理；保留-1哨兵值，避免被夹成1而丢失配置语义。
+        executor.setLogRetentionDays(executorProperties.getLogRetentionDays());
         return executor;
     }
 
