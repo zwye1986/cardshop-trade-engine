@@ -3,7 +3,15 @@ package com.cardshop.trade.engine.infrastructure.persistence;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.cardshop.trade.engine.application.recharge.MinisoWriteOffNotification;
+import com.cardshop.trade.engine.application.recharge.MinisoWriteOffObserver;
+import com.cardshop.trade.engine.application.recharge.V12RedemptionNotifyPayloadSigner;
+import com.cardshop.trade.engine.application.v1.crypto.V12SigningCredential;
+import com.cardshop.trade.engine.application.v1.crypto.V12SigningCredentialStorePort;
+import com.cardshop.trade.engine.infrastructure.persistence.mapper.RechargeNotifyTaskMapper;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.Connection;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import liquibase.Contexts;
@@ -30,6 +38,7 @@ import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 class MinisoBridgeMysqlContractTest {
     private static final String MASTER = "db/changelog/db.changelog-master.yaml";
     private static final String BRIDGE_CHANGE = "0023-miniso-shared-callback-bridge";
+    private static final String REFUND_FIXTURE_ORDER = "fixture-t06", REFUND_FIXTURE_COUPON = "000000000061";
     private static final List<String> BRIDGE_TABLES = List.of(
             "mc_miniso_callback_inbox", "mc_miniso_coupon_guard", "mc_miniso_legacy_notify_task");
 
@@ -120,7 +129,120 @@ class MinisoBridgeMysqlContractTest {
             assertThat(evidence(jdbc)).isEqualTo(evidence);
             assertHistoricalAuthorizationAbsent(jdbc);
             assertInitialOwnershipPublicationAtomic(dataSource, jdbc);
+            assertEngineRefundCommitOnMigratedSchema(false);
         }
+    }
+
+    private void assertEngineRefundCommitOnMigratedSchema(boolean retainForRestart) throws Exception {
+        var f = new MinisoMysqlArbitrationFixture();
+        String order = REFUND_FIXTURE_ORDER, coupon = REFUND_FIXTURE_COUPON;
+        f.seed(order);
+        f.jdbc.update("update recharge_dispatch_outbox set next_retry_time='2099-01-01' where order_id=?", order);
+        f.jdbc.update("update mc_order set trade_engine_owned=1,callback_url='https://fixture.invalid/notify' where order_Id=?", order);
+        f.tx.executeWithoutResult(status -> f.receipts.save(f.receipt(order, coupon, 0)));
+        var events = f.mapper(com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoWriteOffEventMapper.class);
+        var receipts = f.mapper(com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoReceiptMapper.class);
+        var guards = f.mapper(com.cardshop.trade.engine.infrastructure.persistence.mapper.MinisoCouponGuardMapper.class);
+        var used = java.time.LocalDateTime.parse("2026-10-22T09:00:00");
+        var writeoffA = new MinisoWriteOffNotification(coupon, used);
+        var writeoffB = new MinisoWriteOffNotification(coupon, used.plusSeconds(2));
+        var exactB = writeoffB.useTime().plusNanos(678_000_000);
+        var observed = new java.util.concurrent.atomic.AtomicReference<>(exactB.minusSeconds(1));
+        var tm = f.tx.getTransactionManager();
+        var credentials = org.mockito.Mockito.mock(V12SigningCredentialStorePort.class);
+        org.mockito.Mockito.when(credentials.findCurrent("TASK17")).thenReturn(java.util.Optional.of(
+                new V12SigningCredential("fixture", "TASK17", MinisoWriteOffPersistenceTest.KEY)));
+        var tasks = new MybatisRechargeNotifyTaskAdapter(f.mapper(RechargeNotifyTaskMapper.class), new ObjectMapper(),
+                MinisoMysqlArbitrationFixture.CLOCK);
+        var roundStore = new MybatisMinisoWriteOffStore(events, receipts, guards, tasks,
+                new V12RedemptionNotifyPayloadSigner(credentials), tm, MinisoMysqlArbitrationFixture.CLOCK, 10,
+                Duration.ofSeconds(30), 10, MinisoWriteOffObserver.NOOP, null,
+                (code, batch) -> new MybatisMinisoWriteOffStore.RoundEvidence(observed.get(), "supplier-b"));
+        roundStore.accept(writeoffA);
+        assertThat(roundStore.processBatch(1, 0, 100, "fixture-t07").processed()).isEqualTo(1);
+        f.jdbc.update("insert into mc_miniso_refund_event(tenant_code,channel_code,notify_no,coupon_code,refund_time,target_state,request_hash)"
+                + " values('MINISO','MINISO','t06',?,'2026-10-22 09:00:01.321',1,?)", coupon, new byte[32]);
+        long id = f.jdbc.queryForObject("select id from mc_miniso_refund_event where notify_no='t06'", Long.class);
+        var failCompletion = new JdbcTemplate(f.source) {
+            @Override public int update(String sql, Object... args) {
+                if (sql.startsWith("update mc_miniso_refund_event set status=")) {
+                    return super.update("update mc_miniso_refund_event set target_state=2 where id=?", id);
+                }
+                return super.update(sql, args);
+            }
+        };
+        var failing = new MinisoStoreRefundTransactions(failCompletion, events, receipts, guards, tm, MinisoMysqlArbitrationFixture.CLOCK);
+        assertThatThrownBy(() -> failing.commit(id, order, "TASK17", 100023, null, null)).hasMessageContaining("DB_UNAVAILABLE");
+        assertThat(receipts.selectReceipt(order).couponStatus()).isEqualTo(1);
+        assertThat(f.jdbc.queryForObject("select voucher_use_state from recharge_order_ext where order_id=?", String.class, order)).isEqualTo("2");
+        assertThat(f.jdbc.queryForObject("select count(*) from mc_miniso_coupon_watermark where coupon_code=?", Integer.class, coupon)).isZero();
+
+        var worker = new MinisoStoreRefundTransactions(f.jdbc, events, receipts, guards, tm, MinisoMysqlArbitrationFixture.CLOCK);
+        assertThat(worker.commit(id, order, "TASK17", 100023, null, null)).isTrue();
+        assertThat(worker.commit(id, order, "TASK17", 100023, null, null)).isTrue();
+        assertThat(receipts.selectReceipt(order).couponStatus()).isZero();
+        assertThat(receipts.useTime(order)).isEqualTo(used);
+        assertThat(f.jdbc.queryForMap("select voucher_use_state,voucher_use_time,voucher_invalid_time,balance_reserved from recharge_order_ext where order_id=?", order))
+                .containsEntry("voucher_use_state", "1").containsEntry("voucher_use_time", null)
+                .containsEntry("voucher_invalid_time", null).containsEntry("balance_reserved", true);
+        assertThat(f.jdbc.queryForMap("select status,route_target,order_id,org_code from mc_miniso_refund_event where id=?", id))
+                .containsEntry("status", "APPLIED").containsEntry("route_target", "NEW_ENGINE")
+                .containsEntry("order_id", order).containsEntry("org_code", "TASK17");
+        assertThat(f.jdbc.queryForObject("select business_time from mc_miniso_coupon_watermark where coupon_code=?",
+                java.time.LocalDateTime.class, coupon)).isEqualTo("2026-10-22T09:00:01.321");
+        assertThat(f.jdbc.queryForObject("select version from mc_miniso_coupon_watermark where coupon_code=?", Long.class, coupon)).isEqualTo(1L);
+        assertThatThrownBy(() -> roundStore.accept(writeoffB)).hasMessageContaining("DB_UNAVAILABLE");
+        assertThat(receipts.selectReceipt(order).couponStatus()).isZero();
+        observed.set(exactB);
+        roundStore.accept(writeoffB);
+        roundStore.accept(writeoffB);
+        roundStore.accept(writeoffA);
+        assertThat(receipts.useTime(order)).isEqualTo(used);
+        assertThat(receipts.selectReceipt(order).couponStatus()).isEqualTo(1);
+        assertThat(f.jdbc.queryForMap("select round_no,use_time,supplier_use_order_no from mc_miniso_writeoff_round where coupon_code=?", coupon))
+                .containsEntry("round_no", 2L).containsEntry("use_time", exactB).containsEntry("supplier_use_order_no", "supplier-b");
+        assertThat(f.jdbc.queryForObject("select voucher_use_time from recharge_order_ext where order_id=?", java.time.LocalDateTime.class, order))
+                .isEqualTo(writeoffB.useTime());
+        assertThat(f.jdbc.queryForList("select task_id from recharge_notify_task where order_id=?", String.class, order))
+                .containsExactlyInAnyOrder("notify-miniso-redeemed-" + MinisoWriteOffNotification.digest(order + ":" + writeoffA.eventId()),
+                        "notify-miniso-redeemed-" + MinisoWriteOffNotification.digest(order + ":" + writeoffB.roundId(exactB, "supplier-b")));
+        assertThat(f.jdbc.queryForList("select json_unquote(json_extract(payload,'$.use_time')) from recharge_notify_task where order_id=?",
+                String.class, order)).containsExactlyInAnyOrder("2026-10-22 09:00:00", "2026-10-22 09:00:02");
+        f.jdbc.update("insert into mc_miniso_refund_event(tenant_code,channel_code,notify_no,coupon_code,refund_time,target_state,request_hash)"
+                + " values('MINISO','MINISO','t07-b',?,?,3,?)", coupon, exactB.plusNanos(100_000_000), new byte[32]);
+        long refundB = f.jdbc.queryForObject("select id from mc_miniso_refund_event where notify_no='t07-b'", Long.class);
+        assertThat(worker.commit(refundB, order, "TASK17", 100023, null, null)).isTrue();
+        assertThatThrownBy(() -> roundStore.accept(writeoffB)).hasMessageContaining("DB_UNAVAILABLE");
+        assertThat(receipts.selectReceipt(order).couponStatus()).isEqualTo(3);
+        assertThat(f.jdbc.queryForObject("select voucher_use_time is null from recharge_order_ext where order_id=?", Boolean.class, order)).isTrue();
+
+        // 退款首次到达时查到 B：只记史，不能先回写可用；随后 B 可直接建立逐轮水位。
+        f.jdbc.update("delete from mc_miniso_coupon_watermark where coupon_code=?", coupon);
+        f.jdbc.update("delete from mc_miniso_writeoff_round where coupon_code=?", coupon);
+        receipts.updateStatus(order, 1);
+        f.jdbc.update("update recharge_order_ext set voucher_use_state='2',voucher_use_time=? where order_id=?", used, order);
+        f.jdbc.update("insert into mc_miniso_refund_event(tenant_code,channel_code,notify_no,coupon_code,refund_time,target_state,request_hash)"
+                + " values('MINISO','MINISO','t07-late-a',?,'2026-10-22 09:00:01.421',1,?)", coupon, new byte[32]);
+        long late = f.jdbc.queryForObject("select id from mc_miniso_refund_event where notify_no='t07-late-a'", Long.class);
+        assertThat(worker.commit(late, order, "TASK17", 100023, exactB.toInstant(java.time.ZoneOffset.ofHours(8)).toEpochMilli(), "supplier-b")).isTrue();
+        assertThat(f.jdbc.queryForObject("select status from mc_miniso_refund_event where id=?", String.class, late)).isEqualTo("VERIFIED_HISTORY");
+        assertThat(events.watermark(coupon)).isNull();
+        roundStore.accept(writeoffB);
+        assertThat(events.watermark(coupon).time()).isEqualTo(exactB);
+        assertThat(events.watermark(coupon).version()).isEqualTo(1L);
+        if (retainForRestart) return;
+        // 共享脚本下一步仍会对同一夹具做旧端基线断言。
+        f.jdbc.update("delete from mc_miniso_coupon_watermark where coupon_code=?", coupon);
+        f.jdbc.update("delete from mc_miniso_writeoff_round where coupon_code=?", coupon);
+        f.jdbc.update("delete from mc_miniso_refund_event where coupon_code=?", coupon);
+        f.jdbc.update("delete from recharge_notify_task where order_id=?", order);
+        f.jdbc.update("delete from recharge_miniso_writeoff_event where coupon_code=?", coupon);
+        f.jdbc.update("delete from recharge_miniso_receipt where order_id=?", order);
+        f.jdbc.update("delete from mc_miniso_coupon_guard where coupon_code=?", coupon);
+        f.jdbc.update("delete from recharge_dispatch_outbox where order_id=?", order);
+        f.jdbc.update("delete from mc_depart_record where order_id=?", order);
+        f.jdbc.update("delete from recharge_order_ext where order_id=?", order);
+        f.jdbc.update("delete from mc_order where order_Id=?", order);
     }
 
     /**
@@ -259,36 +381,49 @@ class MinisoBridgeMysqlContractTest {
         if (Boolean.getBoolean("miniso.noReleaseResume")) {
             // 脚本单独启动第二个Surefire JVM，禁止依赖第一JVM的内存裁决/通知状态。参见详细设计9.8。
             try (var redis = new MinisoMysqlReleaseRecovery()) { redis.resumeNoReleaseWindows(f); }
-            assertNoReleaseRollbackPreservesEvidence(f);
+            assertApplicationRollbackPreservesEvidence(f);
             return;
         }
         f.jdbc.update("update recharge_dispatch_outbox set next_retry_time='2099-01-01'");
         f.jdbc.update("update recharge_miniso_writeoff_event set next_retry_time='2099-01-01'");
+        assertEngineRefundCommitOnMigratedSchema(true);
         try (var redis = new MinisoMysqlReleaseRecovery()) {
             redis.recoverEveryWindow(f);
             redis.prepareNoReleaseWindows(f);
         }
+        // 模拟重启前仍在旧队列待处理的 A；注入发生在夹具，保留原始业务时间和 B 的全部证据。
+        assertThat(f.jdbc.update("update recharge_miniso_writeoff_event set status='RETRY',next_retry_time='2000-01-01'"
+                + " where coupon_code=? and status='PROCESSED'", REFUND_FIXTURE_COUPON)).isEqualTo(1);
     }
 
-    /** 只在可丢弃夹具最后回滚0025：保留裁决和通知，不能通过删列丢失恢复证据。参见详细设计9.8。 */
-    private void assertNoReleaseRollbackPreservesEvidence(MinisoMysqlArbitrationFixture f) throws Exception {
+    /** 应用回退保留迁移账本；重启后的回放仍须通过带水位的写入路径。参见详细设计9.8及名创客诉 A21。 */
+    private void assertApplicationRollbackPreservesEvidence(MinisoMysqlArbitrationFixture f) {
         var decisions = f.jdbc.queryForList("select * from recharge_order_ext order by order_id");
         var notifications = f.jdbc.queryForList("select * from recharge_notify_task order by task_id");
         var history = checksums(f.jdbc);
-        assertThat(history.subList(history.size()-2,history.size())).extracting(r -> r.get("ID"))
-                .containsExactly("0025-miniso-no-release-decision", "0027-admin-order-route");
-        try (var connection = f.source.getConnection(); var resources = new ClassLoaderResourceAccessor();
-                var migration = new Liquibase(MASTER, resources,
-                        DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection)))) {
-            migration.rollback(2, new Contexts(), new LabelExpression());
-        }
+        assertThat(history).extracting(r -> r.get("ID")).containsSubsequence("0025-miniso-no-release-decision",
+                "0027-admin-order-route", "0028-miniso-refund-event", "0028-miniso-writeoff-round", "0028-miniso-coupon-watermark");
+        assertThat(f.jdbc.queryForMap("select voucher_use_state,voucher_use_time from recharge_order_ext where order_id=?",
+                REFUND_FIXTURE_ORDER)).containsEntry("voucher_use_state", "2")
+                .containsEntry("voucher_use_time", java.time.LocalDateTime.parse("2026-10-22T09:00:02"));
+        assertThat(f.jdbc.queryForMap("select event_source,business_time from mc_miniso_coupon_watermark where coupon_code=?",
+                REFUND_FIXTURE_COUPON)).containsEntry("event_source", "WRITEOFF_ROUND")
+                .containsEntry("business_time", java.time.LocalDateTime.parse("2026-10-22T09:00:02.678"));
+        var first = new MinisoWriteOffNotification(REFUND_FIXTURE_COUPON, java.time.LocalDateTime.parse("2026-10-22T09:00:00"));
+        f.writeOff.accept(first);
+        assertThat(f.jdbc.queryForObject("select status from recharge_miniso_writeoff_event where event_id=?", String.class,
+                first.eventId())).isEqualTo("RETRY");
+        assertThat(f.writeOff.processBatch(1, 0, 100, "a21-resume").processed()).isEqualTo(1);
+        assertThat(f.jdbc.queryForMap("select status,use_time from recharge_miniso_writeoff_event where event_id=?", first.eventId()))
+                .containsEntry("status", "PROCESSED").containsEntry("use_time", first.useTime());
+        assertThat(f.jdbc.queryForMap("select coupon_status,use_time from recharge_miniso_receipt where order_id=?", REFUND_FIXTURE_ORDER))
+                .containsEntry("coupon_status", 1).containsEntry("use_time", first.useTime());
         assertBridgeStructure(f.jdbc);
         assertHistoricalAuthorizationAbsent(f.jdbc);
         assertThat(f.jdbc.queryForList("select * from recharge_order_ext order by order_id")).isEqualTo(decisions);
         assertThat(f.jdbc.queryForList("select * from recharge_notify_task order by task_id")).isEqualTo(notifications);
-        assertThat(checksums(f.jdbc)).isEqualTo(history.subList(0, history.size() - 2));
-        // SELECT 1回滚保留结构但撤销迁移账本，不能把再次update当成常规应用回滚操作。
-        System.out.println("NO_RELEASE rollback: columns/decisions/notifications preserved; previous migration checksums unchanged");
+        assertThat(checksums(f.jdbc)).isEqualTo(history);
+        System.out.println("A21 engine replay: old queued write-off settled without changing round B, decisions or notifications");
     }
 
     private void assertSchemaOnlyPrivileges(JdbcTemplate jdbc, String schema) {

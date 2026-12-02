@@ -807,3 +807,7 @@ databaseChangeLog:
   - include:
       file: 0027-admin-order-route.yaml
       relativeToChangelogFile: true
+
+  - include:
+      file: 0028-miniso-refund-facts.yaml
+      relativeToChangelogFile: true

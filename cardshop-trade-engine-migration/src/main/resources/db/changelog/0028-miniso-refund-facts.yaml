@@ -1,0 +1,100 @@
+databaseChangeLog:
+  # 名创退券支持 T03：三张表分别记账，避免 MySQL 的 DDL 隐式提交留下部分成功但未记账的 changeset。
+  # 仅回退应用并保留数据和迁移账本，不执行数据库 downgrade。
+  - changeSet:
+      id: 0028-miniso-refund-event
+      author: cardshop
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE mc_miniso_refund_event (
+                id bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '退款记录编号',
+                tenant_code varchar(64) NOT NULL COMMENT '验签确定的名创租户',
+                channel_code varchar(64) NOT NULL COMMENT '验签确定的名创渠道',
+                notify_no varchar(64) NOT NULL COMMENT '渠道退款通知流水号，按原文比较',
+                coupon_code varchar(128) COLLATE utf8mb4_bin NOT NULL COMMENT '名创券码，保留前导零',
+                refund_time datetime(3) NOT NULL COMMENT '名创退款成功时间，北京时间',
+                target_state tinyint unsigned NOT NULL COMMENT '名创退款目标态：1可用，3作废',
+                supplier_order_no varchar(128) NULL COMMENT '通知中的名创订单号，仅供追溯，不参与归属定位',
+                request_hash binary(32) NOT NULL COMMENT '首次验签后规范业务字段的SHA-256，不保存签名或原报文',
+                status varchar(24) NOT NULL DEFAULT 'RECEIVED' COMMENT 'RECEIVED收件，FAILED失败，PENDING_VERIFY待核，APPLIED已应用，VERIFIED_HISTORY已核实仅历史',
+                route_target varchar(16) NULL COMMENT '可信处理归属：LEGACY或NEW_ENGINE',
+                order_id varchar(100) COLLATE utf8mb4_bin NULL COMMENT '按券码定位的可信平台订单号',
+                org_code varchar(64) COLLATE utf8mb4_bin NULL COMMENT '可信商户编码',
+                attempt_count int unsigned NOT NULL DEFAULT 0 COMMENT '处理尝试次数',
+                failure_code varchar(64) NULL COMMENT '最近失败分类，不存供应商响应或异常明文',
+                verified_at datetime(3) NULL COMMENT '成功核实业务证据的时间',
+                completed_at datetime(3) NULL COMMENT '归属方事务完成记录时间',
+                received_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '首次收件时间',
+                updated_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+                  ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '更新时间',
+                PRIMARY KEY (id),
+                UNIQUE KEY uk_miniso_refund_notify (tenant_code, channel_code, notify_no),
+                KEY idx_miniso_refund_coupon_time (coupon_code, refund_time),
+                CONSTRAINT chk_miniso_refund_target CHECK (target_state IN (1, 3)),
+                CONSTRAINT chk_miniso_refund_status CHECK (status IN ('RECEIVED', 'FAILED', 'PENDING_VERIFY', 'APPLIED', 'VERIFIED_HISTORY')),
+                CONSTRAINT chk_miniso_refund_route CHECK (route_target IN ('LEGACY', 'NEW_ENGINE')),
+                CONSTRAINT chk_miniso_refund_confirmation CHECK (
+                  (status IN ('APPLIED', 'VERIFIED_HISTORY') AND route_target IS NOT NULL
+                    AND order_id IS NOT NULL AND org_code IS NOT NULL AND verified_at IS NOT NULL AND completed_at IS NOT NULL)
+                  OR (status NOT IN ('APPLIED', 'VERIFIED_HISTORY') AND completed_at IS NULL)
+                )
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin COMMENT='名创退款通知收件与已确认事实';
+
+  - changeSet:
+      id: 0028-miniso-writeoff-round
+      author: cardshop
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE mc_miniso_writeoff_round (
+                event_id varchar(96) NOT NULL COMMENT '平台逐轮核销事件编号',
+                coupon_code varchar(128) COLLATE utf8mb4_bin NOT NULL COMMENT '名创券码',
+                round_no int unsigned NOT NULL COMMENT '同券轮次标识，不作为业务先后依据',
+                use_time datetime(3) NOT NULL COMMENT '名创核销业务时间，北京时间',
+                time_precision varchar(11) NOT NULL COMMENT '原始证据精度：SECOND或MILLISECOND',
+                supplier_use_order_no varchar(128) NULL COMMENT '名创用券订单号，不假定全局唯一',
+                status varchar(24) NOT NULL COMMENT 'APPLIED已应用，VERIFIED_HISTORY已核实仅历史',
+                route_target varchar(16) NOT NULL COMMENT '可信处理归属：LEGACY或NEW_ENGINE',
+                order_id varchar(100) COLLATE utf8mb4_bin NOT NULL COMMENT '可信平台订单号',
+                org_code varchar(64) COLLATE utf8mb4_bin NOT NULL COMMENT '可信商户编码',
+                verified_at datetime(3) NOT NULL COMMENT '成功核实业务证据的时间',
+                created_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '记录落库时间',
+                PRIMARY KEY (event_id),
+                UNIQUE KEY uk_miniso_writeoff_round (coupon_code, round_no),
+                CONSTRAINT chk_miniso_writeoff_round CHECK (round_no > 0),
+                CONSTRAINT chk_miniso_writeoff_precision CHECK (time_precision = 'MILLISECOND'
+                  OR (time_precision = 'SECOND' AND MICROSECOND(use_time) = 0)),
+                CONSTRAINT chk_miniso_writeoff_status CHECK (status IN ('APPLIED', 'VERIFIED_HISTORY')),
+                CONSTRAINT chk_miniso_writeoff_route CHECK (route_target IN ('LEGACY', 'NEW_ENGINE'))
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin COMMENT='名创逐轮核销事实，不替换既有首次历史';
+
+  - changeSet:
+      id: 0028-miniso-coupon-watermark
+      author: cardshop
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE mc_miniso_coupon_watermark (
+                coupon_code varchar(128) COLLATE utf8mb4_bin NOT NULL COMMENT '名创券码，复用现有券guard锁',
+                event_source varchar(24) NOT NULL COMMENT '证据来源：REFUND、WRITEOFF_ROUND、LEGACY_INBOX或ENGINE_EVENT',
+                event_ref varchar(96) NOT NULL COMMENT '对应来源表主键，退款使用id的十进制文本，其余使用event_id',
+                business_time datetime(3) NOT NULL COMMENT '最新已确认业务时间，北京时间，不使用收件时间',
+                time_precision varchar(11) NOT NULL COMMENT '原始证据精度：SECOND或MILLISECOND',
+                voucher_state tinyint unsigned NOT NULL COMMENT '统一券态：1可用，2核销，3作废',
+                route_target varchar(16) NOT NULL COMMENT '可信处理归属：LEGACY或NEW_ENGINE',
+                order_id varchar(100) COLLATE utf8mb4_bin NOT NULL COMMENT '可信平台订单号',
+                org_code varchar(64) COLLATE utf8mb4_bin NOT NULL COMMENT '可信商户编码',
+                version bigint unsigned NOT NULL DEFAULT 1 COMMENT '条件更新版本，不代表业务先后',
+                updated_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+                  ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '更新时间',
+                PRIMARY KEY (coupon_code),
+                CONSTRAINT chk_miniso_watermark_source CHECK (
+                  (event_source = 'REFUND' AND time_precision = 'MILLISECOND' AND voucher_state IN (1, 3))
+                  OR (event_source = 'WRITEOFF_ROUND' AND voucher_state = 2)
+                  OR (event_source IN ('LEGACY_INBOX', 'ENGINE_EVENT') AND time_precision = 'SECOND' AND voucher_state = 2)
+                ),
+                CONSTRAINT chk_miniso_watermark_precision CHECK (time_precision = 'MILLISECOND'
+                  OR (time_precision = 'SECOND' AND MICROSECOND(business_time) = 0)),
+                CONSTRAINT chk_miniso_watermark_route CHECK (route_target IN ('LEGACY', 'NEW_ENGINE'))
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin COMMENT='名创券最新已确认事实水位，不替换财务或履约状态表';

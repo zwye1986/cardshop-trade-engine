@@ -90,6 +90,7 @@ public final class MybatisMinisoWriteOffProtection implements MinisoWriteOffProt
         return receipt.couponStatus() == USED
                 || receipts.useTime(receipt.orderId()) != null
                 || event != null
-                || shared != null;
+                || shared != null
+                || receipts.lockWatermarkVersion(receipt.couponCode()) != null;
     }
 }

@@ -33,6 +33,13 @@ CREATE TABLE mc_order (
     PRIMARY KEY (order_Id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 门店退款归属需排除供货券，随机本地schema仅保留归属列。
+CREATE TABLE mc_supply_order (
+    id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    owner_order_id varchar(100) NOT NULL,
+    KEY idx_fixture_supply_owner (owner_order_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Task10生产凭据事务的最小旧表投影；没有额外唯一券约束替代生产guard协议。
 CREATE TABLE mc_product (
     product_id varchar(64) NOT NULL PRIMARY KEY,

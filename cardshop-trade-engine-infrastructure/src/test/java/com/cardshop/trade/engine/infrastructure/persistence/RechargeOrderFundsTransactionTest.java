@@ -55,6 +55,10 @@ public class RechargeOrderFundsTransactionTest {
         var cfg = new MybatisConfiguration();
         cfg.setMapUnderscoreToCamelCase(true);
         jdbc.execute("create table mc_miniso_coupon_guard(coupon_code varchar(128) primary key,created_at timestamp not null)");
+        jdbc.execute("create table mc_miniso_coupon_watermark(coupon_code varchar(128) primary key,event_source varchar(24),"
+                + "business_time timestamp(3),voucher_state int,route_target varchar(16),order_id varchar(100),org_code varchar(64),version bigint)");
+        jdbc.execute("create table mc_miniso_refund_event(id bigint primary key,coupon_code varchar(128),refund_time timestamp(3),"
+                + "target_state int,status varchar(24),route_target varchar(16),order_id varchar(100),org_code varchar(64),completed_at timestamp(3))");
         jdbc.execute("create table mc_miniso_callback_inbox(event_id varchar(96) primary key,coupon_code varchar(128) unique,use_time timestamp,status varchar(32))");
         cfg.addMapper(MinisoCouponGuardMapper.class);
         cfg.addMapper(MinisoSharedCallbackInboxMapper.class);
