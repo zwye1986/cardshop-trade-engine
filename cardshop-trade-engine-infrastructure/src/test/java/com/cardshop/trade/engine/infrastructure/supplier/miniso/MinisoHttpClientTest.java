@@ -108,12 +108,41 @@ class MinisoHttpClientTest {
         assertThat(abandon.bodyUtf8()).isEqualTo("{\"couponCodes\":\"COUPON-2,COUPON-1\"}");
         verifyAuthentication(abandon, NONCE);
 
-        List<String> codes = IntStream.range(0, 10).mapToObj(i -> "C" + i).toList();
+        List<String> codes = IntStream.range(0, 10).mapToObj(i -> "000" + i).toList();
         client.selectUserCouponList(codes);
         CapturedRequest select = nextRequest();
         assertThat(select.path()).isEqualTo("/tripartite/coupon/selectUserCouponList");
         assertThat(MAPPER.readTree(select.body()).path("couponCodes").asText()).isEqualTo(String.join(",", codes));
         verifyAuthentication(select, NONCE);
+    }
+
+    @Test
+    void stockUsesConfiguredContextAndSignsTheDeduplicatedBatchList() throws Exception {
+        MinisoHttpClient client = new MinisoHttpClient(settings(baseUri.resolve("/supplier/"), Duration.ofSeconds(2)),
+                HttpClient.newHttpClient(), MAPPER, CLOCK, () -> NONCE);
+        responseBody = "{\"code\":200,\"data\":[{\"batchId\":902,\"batchState\":3,\"remainNum\":12,\"updateTime\":null}]}";
+        var batches = IntStream.rangeClosed(902, 951).boxed().toList();
+
+        assertThat(client.queryBatchStock(batches).body().at("/data/0/remainNum").intValue()).isEqualTo(12);
+        CapturedRequest request = nextRequest();
+        assertThat(request.path()).isEqualTo("/supplier/tripartite/coupon/queryBatchStock");
+        assertThat(MAPPER.readTree(request.body()).path("batchIds").textValue())
+                .isEqualTo(String.join(",", batches.stream().map(String::valueOf).toList()));
+        verifyAuthentication(request, NONCE);
+
+        client.queryBatchStock(List.of(902, 11, 902));
+        assertThat(nextRequest().bodyUtf8()).isEqualTo("{\"batchIds\":\"902,11\"}");
+        assertThatThrownBy(() -> client.queryBatchStock(IntStream.rangeClosed(1, 51).boxed().toList()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> client.queryBatchStock(List.of(0))).isInstanceOf(IllegalArgumentException.class);
+        assertThat(requests).isEmpty();
+    }
+
+    @Test
+    void queryRejectsNonNumericCouponCodesWithoutRestrictingLegacyAbandon() {
+        assertThatThrownBy(() -> client(MAPPER).selectUserCouponList(List.of("0001-A")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(requests).isEmpty();
     }
 
     @Test
@@ -196,6 +225,33 @@ class MinisoHttpClientTest {
         MinisoHttpClient client = new MinisoHttpClient(settings(baseUri, Duration.ofMillis(40)),
                 HttpClient.newHttpClient(), MAPPER, CLOCK, () -> NONCE);
         assertThatThrownBy(() -> client.queryGrand("ORDER-1")).isInstanceOf(HttpTimeoutException.class);
+    }
+
+    @Test
+    void readOnlyBudgetIncludesBodyAfterHeadersArrive() throws Exception {
+        var headersSent = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        server.createContext("/tripartite/coupon/selectUserCouponList", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                exchange.sendResponseHeaders(200, 0);
+                exchange.getResponseBody().write('{');
+                exchange.getResponseBody().flush();
+                headersSent.countDown();
+                if (release.await(3, TimeUnit.SECONDS)) exchange.getResponseBody().write('}');
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        MinisoHttpClient client = new MinisoHttpClient(settings(baseUri, Duration.ofSeconds(1)),
+                HttpClient.newHttpClient(), MAPPER, CLOCK, () -> NONCE);
+        try {
+            assertThatThrownBy(() -> client.selectUserCouponList(List.of("0001")))
+                    .isInstanceOf(HttpTimeoutException.class);
+            assertThat(headersSent.getCount()).isZero();
+        } finally {
+            release.countDown();
+        }
     }
 
     @Test

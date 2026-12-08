@@ -23,6 +23,11 @@ public record MinisoWriteOffNotification(String couponCode, LocalDateTime useTim
         return "miniso-redeemed-" + digest("MINISO:REDEEMED:" + couponCode);
     }
 
+    /** 仅用于有可信退款分界和详情证据的新轮；首次事件的 ID 保持兼容。见详细设计 9.8。 */
+    public String roundId(LocalDateTime exactUseTime, String useOrderNo) {
+        return "miniso-round-" + digest(couponCode + "\n" + exactUseTime + "\n" + useOrderNo);
+    }
+
     public static String digest(String value) {
         try {
             return HexFormat.of()

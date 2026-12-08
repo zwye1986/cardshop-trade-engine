@@ -42,6 +42,7 @@ public final class MybatisMinisoWriteOffStore implements MinisoWriteOffStore {
     private final RechargeNotifyTaskPort tasks;
     private final V12RedemptionNotifyPayloadSigner signer;
     private final MerchantNotifyPreparationService notifyPreparation;
+    private final java.util.function.BiFunction<String, Integer, RoundEvidence> roundLookup;
     private final TransactionTemplate tx;
     private final Clock clock;
     private final int maxRetries;
@@ -94,6 +95,16 @@ public final class MybatisMinisoWriteOffStore implements MinisoWriteOffStore {
             RechargeNotifyTaskPort tasks,V12RedemptionNotifyPayloadSigner signer,PlatformTransactionManager tm,
             Clock clock,int maxRetries,Duration backoff,int timeoutSeconds,MinisoWriteOffObserver observer,
             MerchantNotifyPreparationService notifyPreparation) {
+        this(events,receipts,guards,tasks,signer,tm,clock,maxRetries,backoff,timeoutSeconds,observer,notifyPreparation,
+                (coupon, batch) -> null);
+    }
+
+    public MybatisMinisoWriteOffStore(MinisoWriteOffEventMapper events,MinisoReceiptMapper receipts,
+            MinisoCouponGuardMapper guards,RechargeNotifyTaskPort tasks,V12RedemptionNotifyPayloadSigner signer,
+            PlatformTransactionManager tm,Clock clock,int maxRetries,Duration backoff,int timeoutSeconds,
+            MinisoWriteOffObserver observer,MerchantNotifyPreparationService notifyPreparation,
+            java.util.function.BiFunction<String, Integer, RoundEvidence> roundLookup) {
+        this.roundLookup=roundLookup;
         this.notifyPreparation=notifyPreparation;
         this.observer = Objects.requireNonNull(observer);
         this.events = Objects.requireNonNull(events);
@@ -109,6 +120,7 @@ public final class MybatisMinisoWriteOffStore implements MinisoWriteOffStore {
             throw new IllegalArgumentException("Invalid MINISO retry settings");
         tx = new TransactionTemplate(tm);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         tx.setTimeout(timeoutSeconds);
     }
 
@@ -123,9 +135,7 @@ public final class MybatisMinisoWriteOffStore implements MinisoWriteOffStore {
     @Override
     public void accept(MinisoWriteOffNotification notice) {
         try {
-            boolean duplicate =
-                    Boolean.TRUE.equals(
-                            tx.execute(
+            Boolean duplicate = tx.execute(
                                     s -> {
                                         var candidate =
                                                 receipts.selectByCoupon(notice.couponCode());
@@ -135,6 +145,8 @@ public final class MybatisMinisoWriteOffStore implements MinisoWriteOffStore {
                                                         : lockOwned(candidate.orderId(), notice.couponCode());
                                         // 未知归属只能锁同券guard及事件；凭据即使随后出现也留待下一事务定位。
                                         if (owned == null) guards.lockInTransaction(notice.couponCode(), now());
+                                        if (events.lockWatermark(notice.couponCode()) != null
+                                                || events.historicalRefund(notice.couponCode()) != null) return null;
                                         boolean authorized = owned != null
                                                 && Boolean.TRUE.equals(events.terminalDecisionPresent(owned.order().orderId()));
                                         var previous = events.lock(notice.eventId());
@@ -156,13 +168,84 @@ public final class MybatisMinisoWriteOffStore implements MinisoWriteOffStore {
                                             report(REDEEM_VOID_CONFLICT.name(), saved,
                                                     new MinisoWriteOffException(REDEEM_VOID_CONFLICT), true);
                                         return previous != null;
-                                    }));
-            observer.event(duplicate ? "duplicate" : "accepted");
+                                    });
+            if (duplicate == null) acceptProtected(notice);
+            else observer.event(duplicate ? "duplicate" : "accepted");
         } catch (MinisoWriteOffException ex) {
             throw ex;
         } catch (RuntimeException ex) {
             throw MinisoWriteOffFailures.storage(ex);
         }
+    }
+
+    public record RoundEvidence(LocalDateTime time, String useOrderNo) {}
+
+    /** 共库转发与直接验签在有水位时共用。详情锁外查询，提交时复核原水位。见详细设计9.8。 */
+    public void acceptProtected(MinisoWriteOffNotification notice) {
+        String coupon = notice.couponCode();
+        LocalDateTime second = notice.useTime(), upper = second.plusSeconds(1);
+        var mark = events.watermark(coupon);
+        var history = events.historicalRefund(coupon);
+        var boundary = boundary(mark, history);
+        var candidate = receipts.selectByCoupon(coupon);
+        if (boundary == null || candidate == null || !"NEW_ENGINE".equals(boundary.route())
+                || !boundary.orderId().equals(candidate.orderId()) || !boundary.orgCode().equals(candidate.orgCode())
+                || (mark != null && (!mark.route().equals(boundary.route()) || !mark.orderId().equals(boundary.orderId())
+                || !mark.orgCode().equals(boundary.orgCode())))) throw new MinisoWriteOffException(DB_UNAVAILABLE);
+        if (supersededOrDuplicate(boundary, second, upper)) return;
+        int receiptStatus = candidate.couponStatus();
+        String projection = Integer.toString(receiptStatus + 1);
+        if ("WRITEOFF_ROUND".equals(boundary.source()) || boundary.state() != 1 || receiptStatus > 1
+                || (mark != null && mark.state() != receiptStatus + 1)
+                || !events.roundOwnerReady(boundary.orderId(), coupon, projection)) throw new MinisoWriteOffException(DB_UNAVAILABLE);
+        var evidence = roundLookup.apply(coupon, candidate.batchId());
+        if (evidence == null || evidence.time().isBefore(second) || !evidence.time().isBefore(upper)
+                || !evidence.time().isAfter(boundary.time())) throw new MinisoWriteOffException(DB_UNAVAILABLE);
+        tx.executeWithoutResult(status -> {
+            var owned = lockOwned(boundary.orderId(), coupon);
+            if (owned == null || !owned.order().orgCode().equals(boundary.orgCode())
+                    || owned.receipt().batchId() != candidate.batchId()) throw new MinisoWriteOffException(DB_UNAVAILABLE);
+            if (!Objects.equals(mark, events.lockWatermark(coupon)) || !Objects.equals(history, events.historicalRefund(coupon)))
+                throw new MinisoWriteOffException(DB_UNAVAILABLE);
+            var first = receipts.useTime(boundary.orderId());
+            var firstEvent = events.lock(notice.eventId());
+            if (second.isAfter(boundary.time()) && second.equals(first) && firstEvent != null
+                    && PROCESSED.equals(firstEvent.status()) && second.equals(firstEvent.useTime())) return;
+            // 同秒退款需能排除通知仍指向该秒退款前的核销；不能以当前详情替旧通知补身份。
+            if ((!boundary.time().isBefore(second) && (first == null || !first.isBefore(second)))
+                    || (first != null && first.plusSeconds(1).isAfter(boundary.time()))
+                    || (firstEvent != null && !firstEvent.useTime().isBefore(second))
+                    || events.hasOverlappingSharedCallback(coupon, second)
+                    || events.roundInSecond(coupon, second, upper)
+                    || owned.order().orderStatus() != SUCCESS || owned.receipt().couponStatus() != receiptStatus
+                    || !events.roundOwnerReady(boundary.orderId(), coupon, projection)
+                    || Boolean.TRUE.equals(events.terminalDecisionPresent(boundary.orderId())))
+                throw new MinisoWriteOffException(DB_UNAVAILABLE);
+            requireUseTime(owned.receipt(), evidence.time());
+            String id = notice.roundId(evidence.time(), evidence.useOrderNo());
+            // 保留首次凭据核销时间；对外当前时间保持秒级，精确时间保存于水位和逐轮事实。
+            if ((receiptStatus != 1 && receipts.updateStatus(boundary.orderId(), 1) != 1)
+                    || events.redeemVoucher(boundary.orderId(), boundary.orgCode(), second, now()) != 1
+                    || events.insertRound(id, coupon, events.nextRound(coupon), evidence.time(), evidence.useOrderNo(),
+                            boundary.orderId(), boundary.orgCode(), now()) != 1
+                    || (mark == null ? events.startRoundWatermark(coupon, id, evidence.time(), boundary.orderId(), boundary.orgCode())
+                            : events.advanceRound(coupon, id, evidence.time(), mark.version())) != 1)
+                throw new MinisoWriteOffException(DB_UNAVAILABLE);
+            if (notifyPreparation != null || (owned.order().notifyUrl() != null && !owned.order().notifyUrl().isBlank()))
+                createTask(owned.order(), new Event(id, coupon, evidence.time(), boundary.orderId(), boundary.orgCode(), PROCESSED, 0, now(), "", 0));
+        });
+        observer.event("accepted");
+    }
+
+    /** 较新且已核实的仅历史退款可作分界，但不代表本地已投影过可用。 */
+    private static MinisoWriteOffEventMapper.Watermark boundary(MinisoWriteOffEventMapper.Watermark mark,
+            MinisoWriteOffEventMapper.Watermark history) {
+        return mark == null || (history != null && history.time().isAfter(mark.time())) ? history : mark;
+    }
+
+    private static boolean supersededOrDuplicate(MinisoWriteOffEventMapper.Watermark mark, LocalDateTime second, LocalDateTime upper) {
+        return !upper.isAfter(mark.time()) || ("WRITEOFF_ROUND".equals(mark.source())
+                && !mark.time().isBefore(second) && mark.time().isBefore(upper));
     }
 
     /** 到期事件逐笔T2执行，异常回滚后T3按version登记，不能覆盖其它节点已提交结果。 */
@@ -257,6 +340,17 @@ public final class MybatisMinisoWriteOffStore implements MinisoWriteOffStore {
             throw new MinisoWriteOffException(OWNERSHIP_CONFLICT);
         var order = owned.order();
         var receipt = owned.receipt();
+        var mark = boundary(events.lockWatermark(event.couponCode()), events.historicalRefund(event.couponCode()));
+        if (mark != null) {
+            // 老队列没有逐轮查券证据。只结清确定已被替代的投递，不触发历史通知。
+            if (!"NEW_ENGINE".equals(mark.route()) || !order.orderId().equals(mark.orderId())
+                    || !order.orgCode().equals(mark.orgCode())
+                    || !supersededOrDuplicate(mark, event.useTime(), event.useTime().plusSeconds(1)))
+                throw new MinisoWriteOffException(USE_TIME_CONFLICT);
+            if (events.complete(event.eventId(), order.orderId(), order.orgCode(), now()) != 1)
+                throw new MinisoWriteOffException(DB_UNAVAILABLE);
+            return true;
+        }
         // 任一终态裁决一旦提交，迟到核销只能转人工；即使凭据状态被迟到写入污染，也不重新核销。
         // 只让外层T3更新核销事件，不调用stopInvalidation截断已提交裁决的恢复，参见详细设计9.8。
         if (Boolean.TRUE.equals(events.terminalDecisionPresent(order.orderId())))
@@ -272,13 +366,7 @@ public final class MybatisMinisoWriteOffStore implements MinisoWriteOffStore {
         var used = receipts.useTime(order.orderId());
         if (used != null && !used.equals(event.useTime()))
             throw new MinisoWriteOffException(USE_TIME_CONFLICT);
-        try {
-            if (event.useTime().isBefore(LocalDateTime.parse(receipt.beginTime(), TIME))
-                    || event.useTime().isAfter(LocalDateTime.parse(receipt.endTime(), TIME)))
-                throw new MinisoWriteOffException(USE_TIME_OUT_OF_RANGE);
-        } catch (DateTimeParseException ex) {
-            throw new MinisoWriteOffException(USE_TIME_OUT_OF_RANGE);
-        }
+        requireUseTime(receipt, event.useTime());
         // 银行通道不依赖原notify_url，直连空地址由准备服务保留跳过语义。
         if (notifyPreparation != null || (order.notifyUrl() != null && !order.notifyUrl().isBlank())) createTask(order, event);
         if (receipts.redeem(order.orderId(), event.useTime()) != 1)
@@ -288,6 +376,16 @@ public final class MybatisMinisoWriteOffStore implements MinisoWriteOffStore {
         if (events.complete(event.eventId(), order.orderId(), order.orgCode(), now()) != 1)
             throw new MinisoWriteOffException(DB_UNAVAILABLE);
         return true;
+    }
+
+    private static void requireUseTime(MinisoFulfillmentReceipt receipt, LocalDateTime time) {
+        try {
+            if (time.isBefore(LocalDateTime.parse(receipt.beginTime(), TIME))
+                    || time.isAfter(LocalDateTime.parse(receipt.endTime(), TIME)))
+                throw new MinisoWriteOffException(USE_TIME_OUT_OF_RANGE);
+        } catch (DateTimeParseException ex) {
+            throw new MinisoWriteOffException(USE_TIME_OUT_OF_RANGE);
+        }
     }
 
     /** 已有任务保留历史密钥和原文，不能用当前版本重新签名；参见docs/交行直充业务系统详细设计.md「9.5」。 */

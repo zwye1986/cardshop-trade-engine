@@ -42,9 +42,10 @@ public final class MinisoReceiptStore {
                 && Long.parseLong(frozen) == batchId;
     }
 
-    public void save(MinisoFulfillmentReceipt receipt) {
+    /** 返回是否已有逐轮水位；调用方须保留扩展券态，见详细设计9.8。 */
+    public boolean save(MinisoFulfillmentReceipt receipt) {
         try {
-            saveWithinOrderTransaction(receipt);
+            boolean preserveVoucher = saveWithinOrderTransaction(receipt);
             // 可信凭据和旧卡管导出投影必须一起提交；重放同样补齐缺失投影，不覆盖已有冲突数据。
             // 参见详细设计「名创卡密导出兼容修复（2026-10-21）」。主单归属锁仍由上一步持有。
             String existing = mapper.selectLegacyData(receipt.orderId(), receipt.orgCode());
@@ -54,6 +55,7 @@ public final class MinisoReceiptStore {
                             MinisoLegacyOrderData.fromReceipt(receipt)) != 1) {
                 throw new IllegalStateException("LEGACY_DATA_WRITE_CONFLICT");
             }
+            return preserveVoucher;
         } catch (com.cardshop.trade.engine.application.recharge.MinisoWriteOffException ex) {
             throw ex;
         } catch (RuntimeException ex) {
@@ -94,7 +96,7 @@ public final class MinisoReceiptStore {
         }
     }
 
-    private void saveWithinOrderTransaction(MinisoFulfillmentReceipt receipt) {
+    private boolean saveWithinOrderTransaction(MinisoFulfillmentReceipt receipt) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("MINISO receipt requires order transaction");
         }
@@ -113,6 +115,12 @@ public final class MinisoReceiptStore {
         }
         // 已有凭据先锁凭据，首次发布先锁同券guard再insert；锁与终态共用主事务，参见详细设计9.8。
         guards.lockInTransaction(receipt.couponCode(), LocalDateTime.ofInstant(clock.instant(), ZONE));
+        if (existing != null && mapper.lockWatermarkVersion(receipt.couponCode()) != null) {
+            if (receipt.couponStatus() == VOID) throw new com.cardshop.trade.engine.application.recharge.MinisoWriteOffException(
+                    com.cardshop.trade.engine.application.recharge.MinisoWriteOffException.Reason.REDEEM_VOID_CONFLICT);
+            // 履约快照没有逐轮核销时间，不得覆盖可信退款/再核销投影。
+            return true;
+        }
         if (existing != null && existing.couponStatus() == USED && receipt.couponStatus() == VOID) {
             throw new com.cardshop.trade.engine.application.recharge.MinisoWriteOffException(
                     com.cardshop.trade.engine.application.recharge.MinisoWriteOffException.Reason
@@ -128,7 +136,7 @@ public final class MinisoReceiptStore {
             Objects.requireNonNull(protection.get(), "MINISO void protection required")
                     .assertVoidAllowed(receipt.orderId());
         }
-        if (existing == null) return;
+        if (existing == null) return false;
         // 状态3作废终态优先；已使用不能退回未使用/过期。迟到查询只补证据，不回退已知终态。
         int next = existing.couponStatus() == VOID || receipt.couponStatus() == VOID ? VOID
                 : existing.couponStatus() == USED || receipt.couponStatus() == USED ? USED
@@ -136,5 +144,6 @@ public final class MinisoReceiptStore {
         if (next != existing.couponStatus() && mapper.updateStatus(receipt.orderId(), next) != 1) {
             throw new IllegalStateException("MINISO receipt status update failed");
         }
+        return false;
     }
 }

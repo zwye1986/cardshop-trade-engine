@@ -109,6 +109,7 @@ class RechargeFulfillmentVoucherStatePersistenceTest {
                 )
                 """);
         jdbc.execute("create table mc_miniso_coupon_guard(coupon_code varchar(128) primary key, created_at timestamp)");
+        jdbc.execute("create table mc_miniso_coupon_watermark(coupon_code varchar(128) primary key,version bigint)");
         jdbc.execute("create table mc_miniso_callback_inbox(event_id varchar(96) primary key,"
                 + "coupon_code varchar(128) unique, use_time timestamp, status varchar(32))");
         jdbc.execute("create table recharge_miniso_writeoff_event(event_id varchar(96) primary key,"

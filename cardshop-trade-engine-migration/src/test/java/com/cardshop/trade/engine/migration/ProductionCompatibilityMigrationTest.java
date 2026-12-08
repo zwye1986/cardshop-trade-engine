@@ -125,6 +125,102 @@ class ProductionCompatibilityMigrationTest {
     }
 
     @Test
+    void upgradesMinisoHistoryAndKeepsUncommittedRefundAndWatermarkInvisible() throws Exception {
+        oldTables();
+        duplicates();
+        try (var connection = connect(schema); var resources = new ClassLoaderResourceAccessor()) {
+            var database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection));
+            try (var migration = new Liquibase(ENTRY, resources, database)) {
+                // 先只执行到首个退款结构 changeset 之前，再以真实旧表写入历史夹具。
+                int baseline = (int) migration.getDatabaseChangeLog().getChangeSets().stream()
+                        .takeWhile(change -> !change.getId().startsWith("0028-miniso-")).count();
+                migration.update(baseline, new Contexts(), new LabelExpression());
+            }
+        }
+        sql("INSERT INTO mc_miniso_callback_inbox(event_id,coupon_code,use_time,next_retry_time,received_at,updated_at) "
+                + "VALUES('old-inbox','0007','2026-12-01 10:11:12',NOW(),NOW(),NOW())");
+        sql("INSERT INTO recharge_miniso_writeoff_event(event_id,coupon_code,use_time,next_retry_time) "
+                + "VALUES('old-event','0007','2026-12-01 10:11:12',NOW())");
+        var orders = facts();
+        var oldLedger = ledger();
+        migrate(ENTRY);
+        var migratedLedger = ledger();
+        assertThat(migratedLedger).containsAll(oldLedger);
+        migrate(ENTRY);
+        assertThat(ledger()).isEqualTo(migratedLedger);
+        assertThat(facts()).isEqualTo(orders);
+        assertThat(scalar("SELECT CONCAT_WS('|',event_id,coupon_code,use_time) FROM mc_miniso_callback_inbox"))
+                .isEqualTo("old-inbox|0007|2026-12-01 10:11:12");
+        assertThat(scalar("SELECT CONCAT_WS('|',event_id,coupon_code,use_time) FROM recharge_miniso_writeoff_event"))
+                .isEqualTo("old-event|0007|2026-12-01 10:11:12");
+        assertThatThrownBy(() -> sql("INSERT INTO mc_miniso_callback_inbox(event_id,coupon_code,use_time,next_retry_time,received_at,updated_at) "
+                + "VALUES('new-inbox','0007',NOW(),NOW(),NOW(),NOW())")).hasMessageContaining("uk_miniso_inbox_coupon");
+        assertThatThrownBy(() -> sql("INSERT INTO recharge_miniso_writeoff_event(event_id,coupon_code,use_time,next_retry_time) "
+                + "VALUES('new-event','0007',NOW(),NOW())")).hasMessageContaining("uk_miniso_writeoff_coupon");
+        assertThat(scalar("SELECT COUNT(*) FROM mc_miniso_coupon_watermark")).isEqualTo("0");
+
+        String refund = "INSERT INTO mc_miniso_refund_event(tenant_code,channel_code,notify_no,coupon_code,refund_time,target_state,request_hash) "
+                + "VALUES('MINISO','CHANNEL_A','R1','0007','2026-12-01 10:11:12.789',1,UNHEX(SHA2('fixture',256)))";
+        sql(refund);
+        assertThat(scalar("SELECT CONCAT_WS('|',status,refund_time,LENGTH(request_hash)) FROM mc_miniso_refund_event "
+                + "WHERE supplier_order_no IS NULL AND verified_at IS NULL")).isEqualTo("RECEIVED|2026-12-01 10:11:12.789|32");
+        assertThatThrownBy(() -> sql("UPDATE mc_miniso_refund_event SET status='APPLIED'"))
+                .hasMessageContaining("chk_miniso_refund_confirmation");
+        sql(refund.replace("'CHANNEL_A'", "'CHANNEL_B'"));
+        sql(refund.replace("'R1'", "'r1'"));
+        sql(refund.replace("'R1'", "'R1 '"));
+        String nextRefund = refund.replace("'R1'", "'R2'");
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var owner = connect(schema)) {
+            owner.setAutoCommit(false);
+            execute(owner, nextRefund);
+            execute(owner, "UPDATE mc_miniso_refund_event SET status='APPLIED',route_target='LEGACY',"
+                    + "order_id='split-A',org_code='OLD',verified_at=NOW(3),completed_at=NOW(3) WHERE notify_no='R2'");
+            execute(owner, "INSERT INTO mc_miniso_coupon_watermark(coupon_code,event_source,event_ref,business_time,"
+                    + "time_precision,voucher_state,route_target,order_id,org_code) "
+                    + "VALUES('0007','REFUND',LAST_INSERT_ID(),'2026-12-01 10:11:12.789','MILLISECOND',1,'LEGACY','split-A','OLD')");
+            assertThat(scalar("SELECT COUNT(*) FROM mc_miniso_refund_event WHERE notify_no='R2'")).isEqualTo("0");
+            assertThat(scalar("SELECT COUNT(*) FROM mc_miniso_coupon_watermark")).isEqualTo("0");
+            var contender = executor.submit(() -> { sql(nextRefund); return null; });
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10)).until(() ->
+                    !scalar("SELECT COUNT(*) FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l "
+                            + "ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA=DATABASE() "
+                            + "AND l.OBJECT_NAME='mc_miniso_refund_event'").equals("0"));
+            owner.commit();
+            assertThatThrownBy(() -> contender.get(10, java.util.concurrent.TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(java.sql.SQLIntegrityConstraintViolationException.class)
+                    .hasStackTraceContaining("uk_miniso_refund_notify");
+        } finally {
+            executor.shutdownNow();
+        }
+        try (var owner = connect(schema)) {
+            owner.setAutoCommit(false);
+            execute(owner, refund.replace("'R1'", "'R3'"));
+            execute(owner, "UPDATE mc_miniso_coupon_watermark SET business_time='2026-12-01 10:11:14.107', "
+                    + "event_ref=LAST_INSERT_ID(),version=version+1 WHERE coupon_code='0007' AND version=1");
+            owner.rollback();
+        }
+        assertThat(scalar("SELECT COUNT(*) FROM mc_miniso_refund_event WHERE notify_no IN ('R2','R3')")).isEqualTo("1");
+        assertThat(scalar("SELECT CONCAT_WS('|',r.status,w.business_time,w.voucher_state,w.version) FROM mc_miniso_coupon_watermark w "
+                + "JOIN mc_miniso_refund_event r ON CAST(r.id AS CHAR)=w.event_ref WHERE r.notify_no='R2'"))
+                .isEqualTo("APPLIED|2026-12-01 10:11:12.789|1|1");
+        assertThatThrownBy(() -> sql("UPDATE mc_miniso_coupon_watermark SET voucher_state=2 WHERE coupon_code='0007'"))
+                .hasMessageContaining("chk_miniso_watermark_source");
+
+        String writeoff = "INSERT INTO mc_miniso_writeoff_round(event_id,coupon_code,round_no,use_time,time_precision,status,"
+                + "route_target,order_id,org_code,verified_at) VALUES('round-A','0007',1,'2026-12-01 10:11:12.000',"
+                + "'SECOND','VERIFIED_HISTORY','LEGACY','split-A','OLD',NOW(3))";
+        sql(writeoff);
+        sql(writeoff.replace("'round-A','0007',1", "'round-B','0007',2")
+                .replace("12.000", "12.913").replace("'SECOND','VERIFIED_HISTORY'", "'MILLISECOND','APPLIED'"));
+        assertThat(rows("SELECT CONCAT_WS('|',use_time,time_precision,status) FROM mc_miniso_writeoff_round "
+                + "WHERE coupon_code='0007' ORDER BY round_no")).containsExactly(
+                        "2026-12-01 10:11:12.000|SECOND|VERIFIED_HISTORY", "2026-12-01 10:11:12.913|MILLISECOND|APPLIED");
+        assertThatThrownBy(() -> sql(writeoff.replace("'round-A'", "'wrong-id'")))
+                .hasMessageContaining("uk_miniso_writeoff_round");
+    }
+
+    @Test
     void refusesEmptySchema() {
         assertThatThrownBy(() -> migrate(ENTRY)).hasStackTraceContaining("mc_order");
     }

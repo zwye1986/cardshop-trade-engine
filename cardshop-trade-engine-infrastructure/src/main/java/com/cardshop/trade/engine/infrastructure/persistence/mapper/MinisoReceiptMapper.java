@@ -79,6 +79,9 @@ from recharge_miniso_receipt where order_id=#{orderId}
     @Select("select use_time from recharge_miniso_receipt where order_id=#{id} for update")
     java.time.LocalDateTime useTime(@Param("id") String id);
 
+    @Select("select version from mc_miniso_coupon_watermark where coupon_code=#{coupon} for update")
+    Long lockWatermarkVersion(@Param("coupon") String coupon);
+
     @Update(
             "update recharge_miniso_receipt set"
                 + " coupon_status=1,use_time=#{used},updated_at=current_timestamp where"

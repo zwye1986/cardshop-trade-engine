@@ -41,6 +41,7 @@ class MinisoReceiptPersistenceTest {
                     + " default current_timestamp)");
         jdbc.execute("create table mc_miniso_coupon_guard(coupon_code varchar(128) primary key,"
                 + "created_at timestamp not null)");
+        jdbc.execute("create table mc_miniso_coupon_watermark(coupon_code varchar(128) primary key,version bigint)");
         jdbc.execute("create table mc_miniso_callback_inbox(event_id varchar(96) primary key,"
                 + "coupon_code varchar(128) unique not null,use_time timestamp not null,"
                 + "status varchar(32) not null,retry_count int not null,next_retry_time timestamp not null,"

@@ -132,6 +132,15 @@ mysql_fixture() {
     docker exec -i -e MYSQL_PWD="$MINISO_MYSQL_PASSWORD" "$container_id" \
         mysql --protocol=TCP -h127.0.0.1 -uminiso_bridge_it "$MINISO_MYSQL_SCHEMA" "$@"
 }
+# A21 应用回退保留数据和整个迁移账本。比较两次独立 JVM 之间的快照，不按尾部条数撤销迁移。
+rollback_evidence() {
+    mysql_fixture --batch --binary-as-hex <<'SQL'
+SELECT ID, AUTHOR, FILENAME, MD5SUM, EXECTYPE, DATEEXECUTED, ORDEREXECUTED FROM DATABASECHANGELOG ORDER BY ORDEREXECUTED;
+SELECT * FROM mc_miniso_refund_event ORDER BY id;
+SELECT * FROM mc_miniso_writeoff_round ORDER BY event_id;
+SELECT * FROM mc_miniso_coupon_watermark ORDER BY coupon_code;
+SQL
+}
 ready=false
 for ((attempt = 0; attempt < 120; attempt++)); do
     if mysql_fixture -Nse 'SELECT 1' >/dev/null 2>&1; then ready=true; break; fi
@@ -154,8 +163,8 @@ engine_test 'MinisoBridgeMysqlContractTest#actualMaster*'
 verify_report "$engine_report" 1
 if [[ -n "${MINISO_LEGACY_DIR:-}" ]]; then
     rm -f "$legacy_report"
-    legacy_test 'MinisoBridgeMysqlContractTest#consumes*+production*+ownership*+wholeOrder*+http*+routes*+applies*+delivers*+distinct*'
-    verify_report "$legacy_report" 9
+    legacy_test 'MinisoBridgeMysqlContractTest#consumes*+production*+ownership*+wholeOrder*+http*+routes*+applies*+delivers*+distinct*+storeRefund*'
+    verify_report "$legacy_report" 10
 fi
 if [[ "$mode" == --all ]]; then
     mysql_fixture -e 'CREATE TABLE miniso_bridge_test_barrier (seq bigint AUTO_INCREMENT UNIQUE, name varchar(100) PRIMARY KEY, value varchar(100) NOT NULL, committed_at timestamp(3) DEFAULT CURRENT_TIMESTAMP(3)) ENGINE=InnoDB'
@@ -182,10 +191,14 @@ if [[ "$mode" == --all ]]; then
     rm -f "$engine_report"
     engine_test 'MinisoBridgeMysqlContractTest#recovers*' -Dminiso.recoveryTests=true
     verify_report "$engine_report" 1
+    rollback_evidence > "$scratch/a21-before.txt"
     # 第一JVM已退出；同一可丢弃主库内恢复无需释放裁决，不能用重建对象冒充进程重启。
     rm -f "$engine_report"
     engine_test 'MinisoBridgeMysqlContractTest#recovers*' -Dminiso.recoveryTests=true -Dminiso.noReleaseResume=true
     verify_report "$engine_report" 1
+    rollback_evidence > "$scratch/a21-after.txt"
+    cmp -s "$scratch/a21-before.txt" "$scratch/a21-after.txt" || fail 'A21 重启/回放改动了迁移账本或 0028 事实'
+    printf 'PASS: A21 迁移账本、退款、逐轮核销和水位在两次 JVM 之间保持不变 isolation=%s\n' "$MINISO_MYSQL_ISOLATION"
     redis_report="$ROOT/cardshop-trade-engine-infrastructure/target/surefire-reports/TEST-com.cardshop.trade.engine.infrastructure.redis.MinisoLocalRedisContractTest.xml"
     rm -f "$redis_report"
     engine_test MinisoLocalRedisContractTest -Dminiso.localRedisTests=true

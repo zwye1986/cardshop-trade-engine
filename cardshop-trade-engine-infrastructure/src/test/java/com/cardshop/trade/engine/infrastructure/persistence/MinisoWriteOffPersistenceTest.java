@@ -74,6 +74,13 @@ public class MinisoWriteOffPersistenceTest {
                         + " current_timestamp,updated_at timestamp default current_timestamp)");
         jdbc.execute("create table mc_miniso_coupon_guard(coupon_code varchar(128) primary key,"
                 + "created_at timestamp not null)");
+        jdbc.execute("create table mc_miniso_coupon_watermark(coupon_code varchar(128) primary key,event_source varchar(24),"
+                + "event_ref varchar(96),business_time timestamp(3),time_precision varchar(11),voucher_state int,"
+                + "route_target varchar(16),order_id varchar(100),org_code varchar(64),version bigint default 1)");
+        jdbc.execute("create table mc_miniso_refund_event(id bigint primary key,tenant_code varchar(64),channel_code varchar(64),"
+                + "coupon_code varchar(128),refund_time timestamp(3),target_state int,status varchar(24),"
+                + "route_target varchar(16),order_id varchar(100),org_code varchar(64),verified_at timestamp(3),"
+                + "completed_at timestamp(3),failure_code varchar(64),check(id<>1 or completed_at is null))");
         jdbc.execute("create table mc_miniso_callback_inbox(event_id varchar(96) primary key,"
                 + "coupon_code varchar(128) unique not null,use_time timestamp not null,"
                 + "status varchar(32) not null,retry_count int not null,next_retry_time timestamp not null,"
@@ -147,6 +154,70 @@ public class MinisoWriteOffPersistenceTest {
                                         new MinisoWriteOffNotification("C1", USED.plusSeconds(1))))
                 .hasMessage("CONFLICT");
         assertThat(eventStatus()).isEqualTo("INIT");
+    }
+
+    @Test
+    void firstWriteoffAlreadyQueuedCannotRestoreCouponAfterRefund() {
+        seed(0, "https://merchant.invalid/notify");
+        store.accept(notice());
+        jdbc.update("insert into mc_miniso_coupon_watermark values('C1','REFUND','1',?,'MILLISECOND',1,'NEW_ENGINE','O1','A39',1)",
+                USED.plusSeconds(1));
+        assertThat(store.processBatch(1, 0, 100, "worker").processed()).isEqualTo(1);
+        assertThat(receiptMapper.selectReceipt("O1").couponStatus()).isZero();
+        assertThat(count("recharge_notify_task")).isZero();
+    }
+
+    @Test
+    void storeRefundPreservesOriginalWriteoffAndRollsBackIfCompletionFails() {
+        seed(0, "");
+        store.accept(notice());
+        assertThat(store.processBatch(1, 0, 100, "worker").processed()).isEqualTo(1);
+        jdbc.execute("alter table mc_order add trade_engine_owned int default 1 not null");
+        jdbc.execute("create table mc_batch_record(order_no varchar(100),coupon_code varchar(128))");
+        var worker = new MinisoStoreRefundTransactions(jdbc, events, receiptMapper, guards, tx.getTransactionManager(), clock);
+        LocalDateTime refund = USED.plusSeconds(1).plusNanos(321_000_000);
+        for (int id = 1; id <= 6; id++) {
+            jdbc.update("insert into mc_miniso_refund_event(id,tenant_code,channel_code,coupon_code,refund_time,target_state,status)"
+                    + " values(?,'MINISO','MINISO','C1',?,?,'RECEIVED')", id,
+                    id == 2 ? USED.plusNanos(500_000_000) : id == 6 ? refund.plusNanos(100_000_000) : refund,
+                    id < 4 ? 1 : 3);
+        }
+        assertThatThrownBy(() -> worker.commit(1, "O1", "A39", 100023, null, null)).isInstanceOf(RuntimeException.class);
+        assertThat(receiptMapper.selectReceipt("O1").couponStatus()).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select voucher_use_state from recharge_order_ext", String.class)).isEqualTo("2");
+        assertThat(count("mc_miniso_coupon_watermark")).isZero();
+        assertThat(worker.commit(2, "O1", "A39", 100023, null, null)).isFalse();
+        assertThat(worker.commit(2, "O1", "A39", 100023, USED.plusNanos(600_000_000).toInstant(ZoneOffset.ofHours(8)).toEpochMilli(), "B")).isTrue();
+        assertThat(count("mc_miniso_coupon_watermark")).isZero();
+        assertThat(worker.commit(3, "O1", "wrong-org", 100023, null, null)).isFalse();
+        assertThat(worker.commit(3, "O1", "A39", 100024, null, null)).isFalse();
+        jdbc.update("update mc_order set trade_engine_owned=0");
+        assertThat(worker.commit(3, "O1", "A39", 100023, null, null)).isFalse();
+        jdbc.update("update mc_order set trade_engine_owned=1");
+        assertThat(worker.commit(3, "O1", "A39", 100023, null, null)).isTrue();
+        assertThat(worker.commit(3, "O1", "A39", 100023, null, null)).isTrue();
+        assertThat(receiptMapper.selectReceipt("O1").couponStatus()).isZero();
+        assertThat(receiptMapper.useTime("O1")).isEqualTo(USED);
+        assertThat(jdbc.queryForMap("select voucher_use_state,voucher_use_time,voucher_invalid_time,dispatch_status from recharge_order_ext"))
+                .containsEntry("voucher_use_state", "1").containsEntry("voucher_use_time", null)
+                .containsEntry("voucher_invalid_time", null).containsEntry("dispatch_status", "SUCCESS");
+        assertThat(worker.commit(4, "O1", "A39", 100023, null, null)).isFalse();
+        jdbc.update("update mc_miniso_refund_event set refund_time=? where id=5", refund.plusSeconds(1));
+        assertThat(worker.commit(5, "O1", "A39", 100023, null, null)).isTrue();
+        assertThat(receiptMapper.selectReceipt("O1").couponStatus()).isEqualTo(3);
+        assertThat(jdbc.queryForObject("select version from mc_miniso_coupon_watermark", Long.class)).isEqualTo(2L);
+        assertThat(jdbc.queryForList("select status from mc_miniso_refund_event order by id", String.class))
+                .containsExactly("RECEIVED", "VERIFIED_HISTORY", "APPLIED", "RECEIVED", "APPLIED", "RECEIVED");
+        // 模拟锁外查券期间已提交的更新核销水位；T07 才接真实逐轮写入。
+        jdbc.update("update mc_miniso_coupon_watermark set event_source='WRITEOFF_ROUND',event_ref='fixture-b',voucher_state=2");
+        jdbc.update("update recharge_miniso_receipt set coupon_status=1");
+        jdbc.update("update recharge_order_ext set voucher_use_state='2',voucher_use_time=?", refund.plusSeconds(1));
+        assertThat(worker.commit(6, "O1", "A39", 100023, null, null)).isTrue();
+        assertThat(jdbc.queryForObject("select status from mc_miniso_refund_event where id=6", String.class)).isEqualTo("VERIFIED_HISTORY");
+        assertThat(jdbc.queryForObject("select voucher_use_state from recharge_order_ext", String.class)).isEqualTo("2");
+        assertThat(jdbc.queryForObject("select event_ref from mc_miniso_coupon_watermark", String.class)).isEqualTo("fixture-b");
+        assertThat(eventStatus()).isEqualTo("PROCESSED");
+        assertThat(count("recharge_notify_task")).isZero();
     }
 
     @ParameterizedTest

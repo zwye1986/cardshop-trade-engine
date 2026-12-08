@@ -225,8 +225,7 @@ public class MybatisRechargeFulfillmentOrderAdapter implements RechargeFulfillme
                 throw new MinisoWriteOffException(RELEASE_TERMINAL_CONFLICT);
             }
         }
-        saveReceipt(update);
-        writeFulfillmentStatus(update);
+        writeFulfillmentStatus(update, saveReceipt(update));
     }
 
     /** 只有当前可信MINISO订单可读取许可；部分字段损坏不能当作未授权。参见详细设计9.8。 */
@@ -305,7 +304,7 @@ public class MybatisRechargeFulfillmentOrderAdapter implements RechargeFulfillme
                 throw new MinisoWriteOffException(RELEASE_AUTHORIZATION_INCONSISTENT);
             }
             validateSourceEvent(order, sourceEventId);
-            writeFulfillmentStatus(update);
+            writeFulfillmentStatus(update, false);
             int rows = extMapper.update(null, new LambdaUpdateWrapper<RechargeOrderExtDO>()
                     .eq(RechargeOrderExtDO::getOrderId, order.getOrderId())
                     .isNull(RechargeOrderExtDO::getBalanceNoReleaseDecidedAt)
@@ -324,7 +323,7 @@ public class MybatisRechargeFulfillmentOrderAdapter implements RechargeFulfillme
         }
         long amount = preDeductAmount(order);
         validateSourceEvent(order, sourceEventId);
-        writeFulfillmentStatus(update);
+        writeFulfillmentStatus(update, false);
         var authorizedAt = clock.instant().truncatedTo(ChronoUnit.MILLIS);
         int rows = extMapper.update(null, new LambdaUpdateWrapper<RechargeOrderExtDO>()
                 .eq(RechargeOrderExtDO::getOrderId, order.getOrderId())
@@ -520,18 +519,19 @@ public class MybatisRechargeFulfillmentOrderAdapter implements RechargeFulfillme
         }
     }
 
-    private void saveReceipt(OrderFulfillmentStatusUpdate update) {
+    private boolean saveReceipt(OrderFulfillmentStatusUpdate update) {
         // 先保存并锁定可信订单凭据；本方法Spring事务保证凭据/主单/扩展状态整体提交或回滚。
         if (update.minisoReceipt() != null) {
             var store = minisoReceipts.get();
             if (store == null || !update.orderId().equals(update.minisoReceipt().orderId())) {
                 throw new IllegalStateException("MINISO receipt store or order mismatch");
             }
-            store.save(update.minisoReceipt());
+            return store.save(update.minisoReceipt());
         }
+        return false;
     }
 
-    private void writeFulfillmentStatus(OrderFulfillmentStatusUpdate update) {
+    private void writeFulfillmentStatus(OrderFulfillmentStatusUpdate update, boolean preserveVoucher) {
         /*
          * supplierFlowId 对应旧表 mc_order.flow_id，用于运营后台按订单快速定位最后一次供应商流水。
          * 只有真实插入流水后才写入；频控等待、未找到订单等没有流水的状态更新保持 null，避免制造假关联。
@@ -552,7 +552,7 @@ public class MybatisRechargeFulfillmentOrderAdapter implements RechargeFulfillme
                 .set(RechargeOrderExtDO::getLastError, update.failReason())
                 .set(RechargeOrderExtDO::getUpdatedAt, now());
         // 订单充值成功不回退已核销/已作废券；作废时间与通知使用同一事实，见详细设计9.6。
-        if (update.dispatchStatus() == FulfillmentDispatchStatus.SUCCESS) {
+        if (update.dispatchStatus() == FulfillmentDispatchStatus.SUCCESS && !preserveVoucher) {
             String initialState = update.minisoReceipt() == null ? VoucherUseState.UNUSED.code()
                     : switch (update.minisoReceipt().couponStatus()) {
                         case MINISO_COUPON_UNUSED -> VoucherUseState.UNUSED.code();
