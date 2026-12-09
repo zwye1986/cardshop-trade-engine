@@ -128,7 +128,7 @@ if [[ "$legacy_xxl" == true ]]; then
     exit 0
 fi
 run_tests 'ProductionCompatibilityMigrationTest,ProductionOrderIdentityMysqlTest'
-verify_report cardshop-trade-engine-migration migration.ProductionCompatibilityMigrationTest 59
+verify_report cardshop-trade-engine-migration migration.ProductionCompatibilityMigrationTest 60
 verify_report cardshop-trade-engine-infrastructure infrastructure.persistence.ProductionOrderIdentityMysqlTest 24
 run_tests 'ProductionOrderIdentityMysqlTest' -Dproduction.compatibility.collation=utf8mb4_0900_ai_ci
 verify_report cardshop-trade-engine-infrastructure infrastructure.persistence.ProductionOrderIdentityMysqlTest 24

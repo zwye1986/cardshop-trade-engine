@@ -5,24 +5,32 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.StringJoiner;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 /**
- * 名创四个主动 POST 接口的专属协议客户端，不实现重试、业务终态映射或本地库存行为。
+ * 名创主动 POST 接口的专属协议客户端，不实现重试、业务终态映射或本地库存行为。
  *
  * <p>见 {@code docs/交行直充业务系统详细设计.md}「名创 MINISO 专属协议实施约束（2026-10-17）」。
  * 正文只序列化一次，签名与发送使用同一份 UTF-8 字节；网络异常及中断直接透传供上层判定结果未知。
@@ -35,6 +43,9 @@ public final class MinisoHttpClient {
     private static final String NONCE_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
     private static final int NONCE_LENGTH = 32;
     private static final int MAX_COUPON_CODES = 10;
+    private static final int MAX_STOCK_BATCHES = 50;
+    // 退款通知拟定等待 10 秒，为归属方提交和应答预留时间，不沿用履约的 30 秒配置。
+    private static final Duration READ_ONLY_BUDGET = Duration.ofSeconds(4);
     private static final String NONCE_PATTERN = "[a-z0-9]{32}";
 
     private final MinisoSettings settings;
@@ -87,12 +98,39 @@ public final class MinisoHttpClient {
         return post("abandonUserCoupon", Map.of("couponCodes", validatedCouponCodes(couponCodes)));
     }
 
-    /** 按指定券码查询使用状态，只提供协议能力，不启动后台轮询。 */
+    /** 查询券的当前详情；券码保持原样，响应匹配及状态解释由调用方负责。 */
     public MinisoApiResponse selectUserCouponList(List<String> couponCodes) throws IOException, InterruptedException {
-        return post("selectUserCouponList", Map.of("couponCodes", validatedCouponCodes(couponCodes)));
+        String codes = validatedCouponCodes(couponCodes);
+        if (!codes.matches("[0-9]+(?:,[0-9]+)*")) {
+            throw new IllegalArgumentException("MINISO coupon query requires numeric coupon codes");
+        }
+        return post("selectUserCouponList", Map.of("couponCodes", codes), true);
+    }
+
+    /** 按供应商批次号查询库存；同批次只查询一次，不更新卡管库存。 */
+    public MinisoApiResponse queryBatchStock(List<Integer> batchIds) throws IOException, InterruptedException {
+        if (batchIds == null || batchIds.isEmpty()) {
+            throw new IllegalArgumentException("MINISO batchIds are required");
+        }
+        var unique = new LinkedHashSet<Integer>();
+        for (Integer id : batchIds) {
+            if (id == null || id <= 0) throw new IllegalArgumentException("MINISO batchIds must be positive");
+            unique.add(id);
+            if (unique.size() > MAX_STOCK_BATCHES) {
+                throw new IllegalArgumentException("MINISO stock query batch limit exceeded");
+            }
+        }
+        var body = new StringJoiner(",");
+        unique.forEach(id -> body.add(id.toString()));
+        return post("queryBatchStock", Map.of("batchIds", body.toString()), true);
     }
 
     private MinisoApiResponse post(String operation, Map<String, Object> body)
+            throws IOException, InterruptedException {
+        return post(operation, body, false);
+    }
+
+    private MinisoApiResponse post(String operation, Map<String, Object> body, boolean readOnly)
             throws IOException, InterruptedException {
         String nonce = nonceSupplier.get();
         if (nonce == null || !nonce.matches(NONCE_PATTERN)) {
@@ -106,8 +144,13 @@ public final class MinisoHttpClient {
             throw new IOException("MINISO request JSON serialization failed");
         }
         String time = Long.toString(clock.millis());
-        HttpRequest request = HttpRequest.newBuilder(settings.baseUri().resolve(PATH_PREFIX + operation))
-                .timeout(settings.timeout())
+        Duration timeout = readOnly && settings.timeout().compareTo(READ_ONLY_BUDGET) > 0
+                ? READ_ONLY_BUDGET : settings.timeout();
+        // 两个只读接口允许供应商部署在 context-path 下；已有履约路径保持不变。
+        URI endpoint = readOnly ? URI.create(settings.baseUri().toString().replaceFirst("/+$", "") + PATH_PREFIX + operation)
+                : settings.baseUri().resolve(PATH_PREFIX + operation);
+        HttpRequest request = HttpRequest.newBuilder(endpoint)
+                .timeout(timeout)
                 .header("Content-Type", CONTENT_TYPE)
                 .header("tenant", settings.tenant())
                 .header("tripartite", settings.tripartite())
@@ -117,8 +160,26 @@ public final class MinisoHttpClient {
                 .header("sign", signature(nonce, time, bodyBytes))
                 .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
                 .build();
-        HttpResponse<String> response = httpClient.send(request,
-                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        var handler = HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8);
+        HttpResponse<String> response;
+        if (readOnly) {
+            // 只等响应头不足以约束慢响应体；截止后取消整次交换。
+            var exchange = httpClient.sendAsync(request, handler);
+            try {
+                response = exchange.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException exception) {
+                exchange.cancel(true);
+                throw new HttpTimeoutException("MINISO read-only query timed out");
+            } catch (InterruptedException exception) {
+                exchange.cancel(true);
+                throw exception;
+            } catch (ExecutionException exception) {
+                if (exception.getCause() instanceof IOException failure) throw failure;
+                throw new IOException("MINISO read-only transport failed");
+            }
+        } else {
+            response = httpClient.send(request, handler);
+        }
         JsonNode parsed;
         try {
             // 严格读取整份 JSON，不能仅接受有效前缀后忽略尾部损坏或第二份响应内容。

@@ -40,6 +40,7 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -130,10 +131,13 @@ class TradeEngineXxlJobConfigurationTest {
         properties.getXxlJob().getExecutor().setIp("127.0.0.1");
         properties.getXxlJob().getExecutor().setPort(19999);
         properties.getXxlJob().getExecutor().setLogpath("/tmp/cardshop-trade-engine/xxl-job");
+        properties.getXxlJob().getExecutor().setLogRetentionDays(-1);
 
         Object executor = new TradeEngineXxlJobConfiguration().xxlJobSpringExecutor(properties);
 
         assertThat(executor).isInstanceOf(com.xxl.job.core.executor.impl.XxlJobSpringExecutor.class);
+        // -1 是生产关闭 XXL 日志清理的显式哨兵值，不能在装配时被改写为其他天数。
+        assertThat(ReflectionTestUtils.getField(executor, "logRetentionDays")).isEqualTo(-1);
     }
 
     @Test

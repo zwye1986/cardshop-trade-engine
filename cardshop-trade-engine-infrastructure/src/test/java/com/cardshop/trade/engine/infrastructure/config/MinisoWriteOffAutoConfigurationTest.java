@@ -5,6 +5,7 @@ import static org.mockito.Mockito.*;
 
 import com.cardshop.trade.engine.application.recharge.*;
 import com.cardshop.trade.engine.application.v1.crypto.*;
+import com.cardshop.trade.engine.infrastructure.persistence.MinisoStoreRefundTransactions;
 import com.cardshop.trade.engine.infrastructure.persistence.mapper.*;
 
 import org.junit.jupiter.api.Test;
@@ -30,9 +31,17 @@ class MinisoWriteOffAutoConfigurationTest {
                     assertThat(c).hasNotFailed();
                     assertThat(c).doesNotHaveBean(MinisoWriteOffStore.class);
                     assertThat(c).doesNotHaveBean(ReceiveMinisoWriteOffService.class);
+                    assertThat(c).doesNotHaveBean(MinisoStoreRefundTransactions.class);
                     assertThat(c.getBean(MinisoWriteOffProperties.class).isEnabled()).isFalse();
                     assertThat(c.getBean(MinisoWriteOffProperties.class).isProcessingEnabled()).isFalse();
                 });
+    }
+
+    @Test
+    void explicitInternalOptInRegistersRefundTransactionWithoutBearer() {
+        configured().withBean("dataSource", javax.sql.DataSource.class, () -> mock(javax.sql.DataSource.class))
+                .withPropertyValues("trade.engine.supplier.miniso.refund.internal-enabled=true")
+                .run(c -> assertThat(c).hasSingleBean(MinisoStoreRefundTransactions.class));
     }
 
     @Test

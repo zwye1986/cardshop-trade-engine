@@ -15,3 +15,4 @@ deploy/config/a39-simulator.env
 .worktrees/
 .superpowers/
 /.superpowers/
+/.browser-screenshots/

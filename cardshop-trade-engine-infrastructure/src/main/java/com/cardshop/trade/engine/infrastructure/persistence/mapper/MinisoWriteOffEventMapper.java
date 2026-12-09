@@ -10,6 +10,72 @@ import java.util.List;
 public interface MinisoWriteOffEventMapper {
     int QUERY_TIMEOUT_SECONDS = 5;
 
+    String WATERMARK = "select event_source as source,event_ref as eventRef,business_time as time,voucher_state as state,"
+            + "route_target as route,order_id as orderId,org_code as orgCode,version"
+            + " from mc_miniso_coupon_watermark where coupon_code=#{coupon}";
+
+    record Watermark(String source, String eventRef, LocalDateTime time, int state, String route, String orderId,
+                     String orgCode, long version) {}
+
+    @Select(WATERMARK)
+    Watermark watermark(@Param("coupon") String coupon);
+
+    @Select(WATERMARK + " for update")
+    Watermark lockWatermark(@Param("coupon") String coupon);
+
+    @Select("""
+        select 'VERIFIED_HISTORY' as source,null as eventRef,refund_time as time,target_state as state,
+            route_target as route,order_id as orderId,org_code as orgCode,id as version
+          from mc_miniso_refund_event where coupon_code=#{coupon} and status='VERIFIED_HISTORY'
+            and completed_at is not null order by refund_time desc,id desc limit 1
+        """)
+    Watermark historicalRefund(@Param("coupon") String coupon);
+
+    /** 旧轮证据与回查使用相同的闭区间；命中时不能把可能的旧通知写成新轮，见详细设计9.8。 */
+    @Select("select exists(select 1 from mc_miniso_writeoff_round where coupon_code=#{coupon}"
+            + " and use_time between #{earliest} and #{latest})")
+    boolean roundInWindow(@Param("coupon") String coupon, @Param("earliest") LocalDateTime earliest,
+                          @Param("latest") LocalDateTime latest);
+
+    @Select("select exists(select 1 from mc_miniso_callback_inbox where coupon_code=#{coupon} and use_time>=#{second})")
+    boolean hasOverlappingSharedCallback(@Param("coupon") String coupon, @Param("second") LocalDateTime second);
+
+    @Select("select coalesce(max(round_no),1)+1 from mc_miniso_writeoff_round where coupon_code=#{coupon}")
+    int nextRound(@Param("coupon") String coupon);
+
+    @Insert("""
+        insert into mc_miniso_writeoff_round(event_id,coupon_code,round_no,use_time,time_precision,
+            supplier_use_order_no,status,route_target,order_id,org_code,verified_at)
+        values(#{id},#{coupon},#{round},#{time},'MILLISECOND',#{useOrder},'APPLIED','NEW_ENGINE',#{order},#{org},#{now})
+        """)
+    int insertRound(@Param("id") String id, @Param("coupon") String coupon, @Param("round") int round,
+                    @Param("time") LocalDateTime time, @Param("useOrder") String useOrder, @Param("order") String order,
+                    @Param("org") String org, @Param("now") LocalDateTime now);
+
+    @Update("""
+        update mc_miniso_coupon_watermark set event_source='WRITEOFF_ROUND',event_ref=#{id},business_time=#{time},
+            time_precision='MILLISECOND',voucher_state=2,version=version+1 where coupon_code=#{coupon} and version=#{version}
+        """)
+    int advanceRound(@Param("coupon") String coupon, @Param("id") String id, @Param("time") LocalDateTime time,
+                     @Param("version") long version);
+
+    @Insert("""
+        insert into mc_miniso_coupon_watermark(coupon_code,event_source,event_ref,business_time,time_precision,
+            voucher_state,route_target,order_id,org_code)
+        values(#{coupon},'WRITEOFF_ROUND',#{id},#{time},'MILLISECOND',2,'NEW_ENGINE',#{order},#{org})
+        """)
+    int startRoundWatermark(@Param("coupon") String coupon, @Param("id") String id, @Param("time") LocalDateTime time,
+                            @Param("order") String order, @Param("org") String org);
+
+    @Select("""
+        select exists(select 1 from mc_order where order_Id=#{id} and trade_engine_owned=1
+            and (data_status is null or data_status<>'SUPPLY_COUPON_V1'))
+          and not exists(select 1 from mc_batch_record where coupon_code=#{coupon} or order_no=#{id})
+          and exists(select 1 from recharge_order_ext where order_id=#{id} and dispatch_status='SUCCESS'
+            and voucher_use_state=#{state} and voucher_invalid_time is null)
+        """)
+    boolean roundOwnerReady(@Param("id") String id, @Param("coupon") String coupon, @Param("state") String state);
+
     /**
      * 字段逐一对应0021 DDL COMMENT，禁止把含券码的记录默认输出日志。
      *
