@@ -10,11 +10,12 @@ import java.util.List;
 public interface MinisoWriteOffEventMapper {
     int QUERY_TIMEOUT_SECONDS = 5;
 
-    String WATERMARK = "select event_source as source,business_time as time,voucher_state as state,"
+    String WATERMARK = "select event_source as source,event_ref as eventRef,business_time as time,voucher_state as state,"
             + "route_target as route,order_id as orderId,org_code as orgCode,version"
             + " from mc_miniso_coupon_watermark where coupon_code=#{coupon}";
 
-    record Watermark(String source, LocalDateTime time, int state, String route, String orderId, String orgCode, long version) {}
+    record Watermark(String source, String eventRef, LocalDateTime time, int state, String route, String orderId,
+                     String orgCode, long version) {}
 
     @Select(WATERMARK)
     Watermark watermark(@Param("coupon") String coupon);
@@ -23,17 +24,18 @@ public interface MinisoWriteOffEventMapper {
     Watermark lockWatermark(@Param("coupon") String coupon);
 
     @Select("""
-        select 'VERIFIED_HISTORY' as source,refund_time as time,target_state as state,
+        select 'VERIFIED_HISTORY' as source,null as eventRef,refund_time as time,target_state as state,
             route_target as route,order_id as orderId,org_code as orgCode,id as version
           from mc_miniso_refund_event where coupon_code=#{coupon} and status='VERIFIED_HISTORY'
             and completed_at is not null order by refund_time desc,id desc limit 1
         """)
     Watermark historicalRefund(@Param("coupon") String coupon);
 
+    /** 旧轮证据与回查使用相同的闭区间；命中时不能把可能的旧通知写成新轮，见详细设计9.8。 */
     @Select("select exists(select 1 from mc_miniso_writeoff_round where coupon_code=#{coupon}"
-            + " and use_time>=#{second} and use_time<#{upper})")
-    boolean roundInSecond(@Param("coupon") String coupon, @Param("second") LocalDateTime second,
-                          @Param("upper") LocalDateTime upper);
+            + " and use_time between #{earliest} and #{latest})")
+    boolean roundInWindow(@Param("coupon") String coupon, @Param("earliest") LocalDateTime earliest,
+                          @Param("latest") LocalDateTime latest);
 
     @Select("select exists(select 1 from mc_miniso_callback_inbox where coupon_code=#{coupon} and use_time>=#{second})")
     boolean hasOverlappingSharedCallback(@Param("coupon") String coupon, @Param("second") LocalDateTime second);
