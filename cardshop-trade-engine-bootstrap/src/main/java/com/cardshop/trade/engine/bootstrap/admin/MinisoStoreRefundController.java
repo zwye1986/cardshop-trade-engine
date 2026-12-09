@@ -5,8 +5,6 @@ import com.cardshop.trade.engine.application.recharge.MinisoWriteOffNotification
 import com.cardshop.trade.engine.infrastructure.persistence.MinisoStoreRefundTransactions;
 import com.cardshop.trade.engine.infrastructure.persistence.MybatisMinisoWriteOffStore;
 import com.fasterxml.jackson.databind.JsonNode;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -14,44 +12,36 @@ import java.time.format.ResolverStyle;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
-/** 只授权旧卡管的专用服务身份确认引擎退款。仅 204 表示事务提交，见《详细设计》9.8。 */
+/** 卡管内网退款及再核销入口，无应用层鉴权，不得经公网网关转发。见《详细设计》9.8。 */
 @RestController
-@ConditionalOnProperty(name = "trade.engine.supplier.miniso.refund.bearer-token")
+@ConditionalOnProperty(name = "trade.engine.supplier.miniso.refund.internal-enabled", havingValue = "true")
 public final class MinisoStoreRefundController {
     private static final Logger LOG = LoggerFactory.getLogger(MinisoStoreRefundController.class);
     private static final DateTimeFormatter SECOND = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")
             .withResolverStyle(ResolverStyle.STRICT);
     private final LogStormGuard logGuard = LogStormGuard.defaultGuard();
-    private final byte[] credential;
     private final MinisoStoreRefundTransactions transactions;
     private final ObjectProvider<MybatisMinisoWriteOffStore> writeoffs;
 
-    public MinisoStoreRefundController(@Value("${trade.engine.supplier.miniso.refund.bearer-token}") String token,
-                                      MinisoStoreRefundTransactions transactions,
+    public MinisoStoreRefundController(MinisoStoreRefundTransactions transactions,
                                       ObjectProvider<MybatisMinisoWriteOffStore> writeoffs) {
-        credential = token.matches("[A-Za-z0-9._~+/=-]+") ? ("Bearer " + token).getBytes(StandardCharsets.UTF_8) : null;
         this.transactions = transactions;
         this.writeoffs = writeoffs;
     }
 
+    /** 仅 204 表示退款事务已提交，见《详细设计》9.8。 */
     @PostMapping(value = "/internal/miniso/refunds/commit", consumes = MediaType.APPLICATION_JSON_VALUE)
-    public Mono<ResponseEntity<Void>> commit(@RequestHeader HttpHeaders headers, @RequestBody Mono<JsonNode> body) {
-        if (!authorized(headers)) {
-            return Mono.just(ResponseEntity.status(HttpStatus.UNAUTHORIZED).build());
-        }
+    public Mono<ResponseEntity<Void>> commit(@RequestBody Mono<JsonNode> body) {
         return body.flatMap(payload -> {
             var event = payload.path("eventId");
             var batch = payload.path("batchId");
@@ -81,8 +71,7 @@ public final class MinisoStoreRefundController {
 
     /** 旧卡管只转发已验签的核销提示；引擎拒绝使用该入口创建首次事件，见详细设计9.8。 */
     @PostMapping(value = "/internal/miniso/writeoffs/round", consumes = MediaType.APPLICATION_JSON_VALUE)
-    public Mono<ResponseEntity<Void>> round(@RequestHeader HttpHeaders headers, @RequestBody Mono<JsonNode> body) {
-        if (!authorized(headers)) return Mono.just(ResponseEntity.status(HttpStatus.UNAUTHORIZED).build());
+    public Mono<ResponseEntity<Void>> round(@RequestBody Mono<JsonNode> body) {
         return body.flatMap(payload -> {
             String coupon = payload.path("couponCode").textValue(), time = payload.path("useTime").textValue();
             if (!payload.isObject() || payload.size() != 2 || !text(coupon, 128) || !coupon.matches("[0-9]+")
@@ -105,12 +94,6 @@ public final class MinisoStoreRefundController {
                 return Mono.just(ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build());
             });
         }).defaultIfEmpty(ResponseEntity.badRequest().build());
-    }
-
-    private boolean authorized(HttpHeaders headers) {
-        var auth = headers.get(HttpHeaders.AUTHORIZATION);
-        return credential != null && auth != null && auth.size() == 1
-                && MessageDigest.isEqual(credential, auth.getFirst().getBytes(StandardCharsets.UTF_8));
     }
 
     private static boolean text(String value, int max) {

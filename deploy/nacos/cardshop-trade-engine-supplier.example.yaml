@@ -13,6 +13,9 @@ trade:
         key: ${MINISO_API_KEY:}
         # MINISO单次30秒，发券/查询/作废共用；不自动重发作废。
         timeout-ms: 30000
+        # 仅在核实卡管可直连且公网不转发后，才开放无 Bearer 的退款/再核销入口。
+        refund:
+          internal-enabled: false
         # 核销接收/恢复与主动发券独立；停入口后可保留processing-enabled继续恢复。
         callback:
           enabled: false

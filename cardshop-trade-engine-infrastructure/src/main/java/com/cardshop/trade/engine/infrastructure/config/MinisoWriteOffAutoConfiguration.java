@@ -43,7 +43,7 @@ public class MinisoWriteOffAutoConfiguration {
 
     /** 和退款内部入口同一开关；与核销 Job 独立，并绑定共享主库。见详细设计 9.8。 */
     @Bean
-    @ConditionalOnProperty(name = "trade.engine.supplier.miniso.refund.bearer-token")
+    @ConditionalOnProperty(name = "trade.engine.supplier.miniso.refund.internal-enabled", havingValue = "true")
     public MinisoStoreRefundTransactions minisoStoreRefundTransactions(@Qualifier("dataSource") DataSource dataSource,
             MinisoWriteOffEventMapper events, MinisoReceiptMapper receipts, MinisoCouponGuardMapper guards,
             PlatformTransactionManager transactionManager, Clock clock) {
