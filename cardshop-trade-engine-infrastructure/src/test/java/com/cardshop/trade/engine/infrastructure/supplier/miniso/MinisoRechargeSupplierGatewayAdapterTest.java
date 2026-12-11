@@ -100,6 +100,18 @@ class MinisoRechargeSupplierGatewayAdapterTest {
     }
 
     @Test
+    void originalOrderQueryAcceptsExplicitNullPhoneWithoutLocalReceipt() {
+        String raw = envelope(coupon(0).replace("\"" + PHONE + "\"", "null"));
+        reply(raw);
+        var response = adapter(Optional.empty()).query(query());
+        assertSuccess(response, 0);
+        assertThat(response.rawResponse()).isEqualTo(raw);
+        Call call = calls.remove();
+        assertThat(call.path()).endsWith("/queryGrand");
+        assertThat(call.body()).isEqualTo(JSON.createObjectNode().put("orderNo", ORDER));
+    }
+
+    @Test
     void incompleteOrMismatchedReceiptNeverBecomesTerminal() throws Exception {
         JsonNode valid = JSON.readTree(coupon(0));
         for (String field : List.of("batchId", "phone", "couponCode", "beginTime", "endTime", "status")) {
@@ -118,6 +130,15 @@ class MinisoRechargeSupplierGatewayAdapterTest {
                 coupon(0).replace("\"status\":0", "\"status\":0.0"))) {
             reply(envelope(damaged));
             assertUnknown(adapter().query(query()));
+        }
+        for (String phone : List.of("\"\"", "\"   \"", "\"null\"", PHONE)) {
+            reply(envelope(coupon(0).replace("\"" + PHONE + "\"", phone)));
+            assertUnknown(adapter().query(query()));
+        }
+        String guestCoupon = coupon(0).replace("\"" + PHONE + "\"", "null");
+        for (String damaged : List.of(guestCoupon.replace("123", "124"), guestCoupon.replace(COUPON, ""))) {
+            reply(envelope(damaged));
+            assertUnknown(adapter(Optional.empty()).query(query()));
         }
     }
 
@@ -310,9 +331,7 @@ class MinisoRechargeSupplierGatewayAdapterTest {
         assertThat(calls.remove().path()).endsWith("/queryGrand");
         assertThat(calls).isEmpty();
 
-        // 同一缺字段回包不能扩散为普通查单或发券的成功证据。
-        reply(raw);
-        assertUnknown(adapter().query(query()));
+        // 首发不复用查单或作废恢复的手机号例外。
         reply(raw.replace("\"status\":3", "\"status\":0"));
         assertUnknown(adapter().dispatch(dispatch("MINISO")));
     }

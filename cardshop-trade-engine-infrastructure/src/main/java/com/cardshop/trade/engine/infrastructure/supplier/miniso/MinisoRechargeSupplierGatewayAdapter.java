@@ -131,8 +131,8 @@ public final class MinisoRechargeSupplierGatewayAdapter implements RechargeSuppl
     }
 
     /**
-     * 作废恢复仅核对券身份和状态，允许远端缺手机号，有效期沿用本地持久事实；普通发券/查单仍严格。
-     * 非空冲突手机号及非文本值不得被当成“缺失”放行。参见详细设计2026-10-26作废恢复修订。
+     * 普通原单查单仅兼容潜客回包的显式 JSON null，凭据仍使用冻结订单手机号；首发不适用此例外。
+     * 作废恢复允许缺手机号且沿用本地有效期，仍需确认同券已作废。参见详细设计「名创潜客原单查单」与作废恢复修订。
      */
     private static Optional<MinisoFulfillmentReceipt> receipt(MinisoApiResponse response, TrustedOrder order,
             boolean query, MinisoFulfillmentReceipt persistedReceipt) {
@@ -144,9 +144,10 @@ public final class MinisoRechargeSupplierGatewayAdapter implements RechargeSuppl
         if (!coupon.isObject() || !batchId.isIntegralNumber() || !batchId.canConvertToInt()
                 || batchId.intValue() != order.batchId()) return Optional.empty();
         JsonNode phone = coupon.path("phone");
-        boolean missingPhone = phone.isMissingNode() || phone.isNull() || (phone.isTextual() && phone.textValue().isBlank());
-        if (!(persistedReceipt != null && missingPhone)
-                && !text(coupon, "phone").equals(order.snapshot().account())) return Optional.empty();
+        boolean allowMissingPhone = persistedReceipt != null
+                ? phone.isMissingNode() || phone.isNull() || (phone.isTextual() && phone.textValue().isBlank())
+                : query && phone.isNull();
+        if (!allowMissingPhone && !text(coupon, "phone").equals(order.snapshot().account())) return Optional.empty();
         String code = text(coupon, "couponCode");
         String begin = persistedReceipt == null ? text(coupon, "beginTime") : persistedReceipt.beginTime();
         String end = persistedReceipt == null ? text(coupon, "endTime") : persistedReceipt.endTime();

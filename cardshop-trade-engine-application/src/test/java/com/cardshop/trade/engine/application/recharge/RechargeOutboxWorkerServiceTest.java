@@ -964,10 +964,12 @@ class RechargeOutboxWorkerServiceTest {
     @Test
     void supplierQuerySuccessAdvancesOrderToSuccessAndCreatesNotifyTask() {
         FakeOutboxPort outboxPort = new FakeOutboxPort(supplierQueryOutbox());
-        FakeFulfillmentOrderPort orderPort = new FakeFulfillmentOrderPort(supplierAcceptedOrder());
+        FakeFulfillmentOrderPort orderPort = new FakeFulfillmentOrderPort(minisoOrder(13, true, "SUPPLIER_ACCEPTED"));
+        var receipt = new MinisoFulfillmentReceipt("ORDER-1", "A36", 123, "TEST-C1", "13800138000",
+                "2026-07-01 00:00:00", "2026-12-01 00:00:00", 0);
         FakeSupplierGatewayPort supplierGateway = new FakeSupplierGatewayPort(
                 SupplierGatewayResponse.success("unused", "0", "unused", "{}"),
-                SupplierGatewayResponse.success("SUP-1002", "0", "success", "{\"status\":\"SUCCESS\"}"));
+                SupplierGatewayResponse.success("ORDER-1", "200", "success", "{}").withMinisoReceipt(receipt));
         FakeNotifyTaskPort notifyTaskPort = new FakeNotifyTaskPort();
         FakeFrequencyPort frequencyPort = new FakeFrequencyPort(true);
 
@@ -988,11 +990,13 @@ class RechargeOutboxWorkerServiceTest {
                 service.processDue(1, 0, 10, "worker-A", List.of(OutboxEventType.SUPPLIER_QUERY), 1);
 
         assertThat(result.succeeded()).isEqualTo(1);
+        assertThat(supplierGateway.dispatchRequests).isEmpty();
         assertThat(outboxPort.successes).containsExactly("supplier-query-ORDER-1");
         assertThat(orderPort.statusUpdates).singleElement().satisfies(update -> {
             assertThat(update.dispatchStatus()).isEqualTo(FulfillmentDispatchStatus.SUCCESS);
             assertThat(update.orderStatus()).isEqualTo(12);
             assertThat(update.dataStatus()).isEqualTo("PROCESSED");
+            assertThat(update.minisoReceipt()).isEqualTo(receipt);
         });
         assertThat(orderPort.flowStarts).singleElement().satisfies(flow ->
                 assertThat(flow.supplierRequestId()).isEqualTo("supplier-query-ORDER-1"));
